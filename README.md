@@ -35,8 +35,8 @@ A lightweight, Codex-Pets-style **transparent desktop companion** built with **P
 ## Quick Start / 快速开始
 
 ```bash
-git clone https://github.com/ZYXenon/Gemini-desktop-pet-.git
-cd Gemini-desktop-pet-
+git clone https://github.com/ZYXenon/Gemini-desktop-pet.git
+cd Gemini-desktop-pet
 pip install -r requirements.txt
 python main.py
 ```
