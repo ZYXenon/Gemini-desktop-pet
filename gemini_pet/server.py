@@ -15,6 +15,7 @@ from gemini_pet.state import PetStateStore
 
 class _PetRequestHandler(BaseHTTPRequestHandler):
     store: PetStateStore
+    quota_monitor = None
     on_state_change: Optional[Callable[[], None]] = None
 
     def log_message(self, format: str, *args) -> None:  # noqa: A002
@@ -84,6 +85,13 @@ class _PetRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/quota":
+            if self.quota_monitor is None:
+                self._send_json(200, {"ok": False, "error": "quota_monitor_disabled"})
+                return
+            self._send_json(200, {"ok": True, **self.quota_monitor.get_view()})
+            return
+
         self._send_json(404, {"ok": False, "error": "not_found"})
 
     def do_POST(self) -> None:  # noqa: N802
@@ -144,8 +152,30 @@ class _PetRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "state": resolved.state})
             return
 
+        if path == "/quota/refresh":
+            if self.quota_monitor is not None:
+                self.quota_monitor.refresh_now()
+            self._send_json(200, {"ok": self.quota_monitor is not None})
+            return
+
+        if path == "/quota/account":
+            if self.quota_monitor is None:
+                self._send_json(404, {"ok": False, "error": "quota_monitor_disabled"})
+                return
+            label = data.get("label")
+            new_lbl = self.quota_monitor.switch_active_account(str(label) if label else None)
+            self._send_json(200, {"ok": True, "active_label": new_lbl})
+            return
+
         # Extension point for future Gemini API chat integration:
         # POST /chat can be added here later without restructuring the app.
+        if path == "/quota":
+            if self.quota_monitor is None:
+                self._send_json(200, {"ok": False, "error": "quota_monitor_disabled"})
+                return
+            self._send_json(200, {"ok": True, **self.quota_monitor.get_view()})
+            return
+
         self._send_json(404, {"ok": False, "error": "not_found"})
 
     def do_DELETE(self) -> None:  # noqa: N802
@@ -157,6 +187,13 @@ class _PetRequestHandler(BaseHTTPRequestHandler):
                 self.on_state_change()
             self._send_json(200, {"ok": True, "state": resolved.state})
             return
+        if path == "/quota":
+            if self.quota_monitor is None:
+                self._send_json(200, {"ok": False, "error": "quota_monitor_disabled"})
+                return
+            self._send_json(200, {"ok": True, **self.quota_monitor.get_view()})
+            return
+
         self._send_json(404, {"ok": False, "error": "not_found"})
 
 
@@ -169,11 +206,13 @@ class PetControlServer:
         host: str = DEFAULT_HOST,
         port: int = DEFAULT_PORT,
         on_state_change: Optional[Callable[[], None]] = None,
+        quota_monitor=None,
     ) -> None:
         self.store = store
         self.host = host
         self.port = port
         self.on_state_change = on_state_change
+        self.quota_monitor = quota_monitor
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._server_thread: Optional[threading.Thread] = None
         self._watcher_thread: Optional[threading.Thread] = None
@@ -189,6 +228,7 @@ class PetControlServer:
             (_PetRequestHandler,),
             {
                 "store": self.store,
+                "quota_monitor": self.quota_monitor,
                 "on_state_change": self.on_state_change,
             },
         )

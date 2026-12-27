@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from gemini_pet.config import AVAILABLE_SCALES, DEFAULT_PORT, STATE_ORDER, STATES
+from gemini_pet.quota import QuotaBucket, QuotaMonitor, format_countdown, format_local_clock
 from gemini_pet.sprite_engine import SpriteEngine, draw_four_point_star
 from gemini_pet.state import PetStateStore, ResolvedState, save_user_config
 from gemini_pet.ui.bubble import SpeechBubble
@@ -39,11 +40,61 @@ def _build_tray_icon() -> QIcon:
     return QIcon(pm)
 
 
+class _QuotaBar(QWidget):
+    """Compact sleek progress bar with label, percentage, and reset countdown."""
+
+    def __init__(self, label: str) -> None:
+        super().__init__(None)
+        self._label = label
+        self._percent = 100
+        self._reset_text = "—"
+        self._accent = QColor("#10B981")
+        self.setFixedHeight(32)
+
+    def set_data(self, percent: int, reset_text: str) -> None:
+        self._percent = max(0, min(100, int(percent)))
+        self._reset_text = reset_text
+        if self._percent <= 20:
+            self._accent = QColor("#EF4444")
+        elif self._percent <= 50:
+            self._accent = QColor("#F59E0B")
+        else:
+            self._accent = QColor("#10B981")
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w = self.width()
+
+        top_font = QFont("Microsoft YaHei UI", 8, QFont.Weight.DemiBold)
+        p.setFont(top_font)
+        p.setPen(QColor("#E2E8F0"))
+        p.drawText(QRectF(0, 0, w * 0.42, 17), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, f"{self._label}  {self._percent}%")
+
+        right_font = QFont("Microsoft YaHei UI", 7)
+        p.setFont(right_font)
+        p.setPen(QColor("#94A3B8"))
+        p.drawText(QRectF(w * 0.43, 0, w * 0.57, 17), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, self._reset_text)
+
+        track = QRectF(0, 21, w, 6)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(51, 65, 85, 210))
+        p.drawRoundedRect(track, 3, 3)
+
+        fill_w = max(0.0, w * (self._percent / 100.0))
+        if fill_w > 0:
+            p.setBrush(self._accent)
+            p.drawRoundedRect(QRectF(0, 21, max(6.0, fill_w), 6), 3, 3)
+
+
 class ControlPopover(QWidget):
-    """Compact dark popover toggled by double-clicking the pet (tasks + state preview)."""
+    """Compact dark popover toggled by double-clicking the pet (tasks + quota + state preview)."""
 
     preview_state = Signal(str)
     clear_tasks = Signal()
+    refresh_quota = Signal()
+    switch_account = Signal()
 
     def __init__(self, port: int = DEFAULT_PORT) -> None:
         super().__init__(None)
@@ -57,10 +108,10 @@ class ControlPopover(QWidget):
         self._build_ui()
 
     def _build_ui(self) -> None:
-        self.setFixedWidth(286)
+        self.setFixedWidth(316)
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
-        root.setSpacing(8)
+        root.setSpacing(7)
 
         header = QHBoxLayout()
         title = QLabel("✦ Gemi 状态面板")
@@ -82,13 +133,65 @@ class ControlPopover(QWidget):
         self._status_lbl.setStyleSheet("color: #C7D2FE; font-size: 11px;")
         root.addWidget(self._status_lbl)
 
-        self._tasks_lbl = QLabel("暂无活跃 Gemini 任务")
+        self._tasks_lbl = QLabel("暂无活跃任务")
         self._tasks_lbl.setWordWrap(True)
         self._tasks_lbl.setStyleSheet(
             "color: #CBD5E1; background: rgba(30, 41, 59, 175);"
-            "border-radius: 8px; padding: 7px 9px; font-size: 11px;"
+            "border-radius: 8px; padding: 6px 9px; font-size: 11px;"
         )
         root.addWidget(self._tasks_lbl)
+
+        # --- Quota monitoring card ---
+        quota_box = QWidget()
+        quota_box.setStyleSheet("background: rgba(30, 41, 59, 175); border-radius: 9px;")
+        q_layout = QVBoxLayout(quota_box)
+        q_layout.setContentsMargins(9, 7, 9, 8)
+        q_layout.setSpacing(4)
+
+        q_head = QHBoxLayout()
+        q_title = QLabel("额度监控")
+        q_title.setStyleSheet("color: #A5B4FC; font-size: 10px; font-weight: 600; background: transparent;")
+        q_head.addWidget(q_title)
+        q_head.addStretch()
+
+        self._acct_btn = QPushButton("账号 A ⇄")
+        self._acct_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._acct_btn.setToolTip("切号后点击切换当前记录标签，并保留另一账号的重置倒计时")
+        self._acct_btn.setStyleSheet(
+            "QPushButton { color: #E0E7FF; background: rgba(67, 56, 202, 160);"
+            "border: none; border-radius: 6px; padding: 2px 7px; font-size: 10px; }"
+            "QPushButton:hover { background: rgba(99, 102, 241, 220); }"
+        )
+        self._acct_btn.clicked.connect(self.switch_account.emit)
+        q_head.addWidget(self._acct_btn)
+
+        self._q_refresh_btn = QPushButton("↻")
+        self._q_refresh_btn.setFixedSize(20, 18)
+        self._q_refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._q_refresh_btn.setToolTip("立即刷新额度 (agy usage --json)")
+        self._q_refresh_btn.setStyleSheet(
+            "QPushButton { color: #94A3B8; background: transparent; border: none; font-size: 12px; }"
+            "QPushButton:hover { color: #FFFFFF; }"
+        )
+        self._q_refresh_btn.clicked.connect(self.refresh_quota.emit)
+        q_head.addWidget(self._q_refresh_btn)
+        q_layout.addLayout(q_head)
+
+        self._bar_5h = _QuotaBar("Gemini 5h")
+        self._bar_weekly = _QuotaBar("Gemini 周")
+        q_layout.addWidget(self._bar_5h)
+        q_layout.addWidget(self._bar_weekly)
+
+        self._q_other_lbl = QLabel("副号快照：切号后点右上角标签即可记住重置时间")
+        self._q_other_lbl.setWordWrap(True)
+        self._q_other_lbl.setStyleSheet("color: #94A3B8; font-size: 10px; background: transparent; margin-top: 2px;")
+        q_layout.addWidget(self._q_other_lbl)
+
+        self._q_hint_lbl = QLabel("")
+        self._q_hint_lbl.setStyleSheet("color: #64748B; font-size: 9px; background: transparent;")
+        self._q_hint_lbl.hide()
+        q_layout.addWidget(self._q_hint_lbl)
+        root.addWidget(quota_box)
 
         preview_lbl = QLabel("快速预览状态")
         preview_lbl.setStyleSheet("color: #94A3B8; font-size: 10px; margin-top: 2px;")
@@ -124,6 +227,54 @@ class ControlPopover(QWidget):
         clear_btn.clicked.connect(self.clear_tasks.emit)
         footer.addWidget(clear_btn)
         root.addLayout(footer)
+        self.adjustSize()
+
+    def update_quota(self, view: dict) -> None:
+        active_lbl = view.get("active_label", "账号 A")
+        other_lbl = view.get("other_label", "账号 B")
+        self._acct_btn.setText(f"{active_lbl} ⇄")
+        self._q_refresh_btn.setText("…" if view.get("fetching") else "↻")
+
+        active = view.get("active")
+        if active and active.get("buckets"):
+            bmap = {b["id"]: QuotaBucket.from_dict(b) for b in active["buckets"]}
+            b5 = bmap.get("gemini-5h")
+            bw = bmap.get("gemini-weekly")
+            if b5:
+                clock = format_local_clock(b5.reset_ts)
+                cd = format_countdown(b5.reset_ts)
+                self._bar_5h.set_data(b5.percent, f"{cd} ({clock})" if clock else cd)
+            if bw:
+                clock = format_local_clock(bw.reset_ts)
+                cd = format_countdown(bw.reset_ts)
+                self._bar_weekly.set_data(bw.percent, f"{cd} ({clock})" if clock else cd)
+            p3 = bmap.get("3p-5h")
+            if p3:
+                self._q_hint_lbl.setText(f"Claude/GPT 5h: {p3.percent}%")
+                self._q_hint_lbl.show()
+            else:
+                self._q_hint_lbl.hide()
+        else:
+            err = view.get("last_error") or ("正在查询额度…" if view.get("fetching") else "等待获取额度")
+            self._bar_5h.set_data(0, err)
+            self._bar_weekly.set_data(0, "—")
+            self._q_hint_lbl.hide()
+
+        other = view.get("other")
+        if other and other.get("buckets"):
+            omap = {b["id"]: QuotaBucket.from_dict(b) for b in other["buckets"]}
+            ob5 = omap.get("gemini-5h")
+            if ob5:
+                cd = format_countdown(ob5.reset_ts)
+                color = "#34D399" if cd == "已到重置时间" else "#94A3B8"
+                self._q_other_lbl.setText(
+                    f"<span style='color:{color}'>{other_lbl} 快照：5h {ob5.percent}% · {cd}</span>"
+                )
+            else:
+                self._q_other_lbl.setText(f"{other_lbl}：已保存快照")
+        else:
+            self._q_other_lbl.setText(f"{other_lbl} 快照：切号后点「{active_lbl} ⇄」切换记录")
+
         self.adjustSize()
 
     def update_status(self, resolved: ResolvedState) -> None:
@@ -167,21 +318,26 @@ class GeminiPetWindow(QWidget):
     """Floating transparent always-on-top Gemini mascot window."""
 
     state_changed_signal = Signal()
+    quota_updated_signal = Signal()
+    quota_alert_signal = Signal(str, str, str)
 
     def __init__(
         self,
         store: PetStateStore,
         user_config: dict,
         port: int = DEFAULT_PORT,
+        quota_monitor: Optional[QuotaMonitor] = None,
     ) -> None:
         super().__init__(None)
         self.store = store
         self.user_config = user_config
         self.port = port
+        self.quota_monitor = quota_monitor
         self._scale = float(user_config.get("scale", 1.0))
         self._always_on_top = bool(user_config.get("always_on_top", True))
         self._show_bubbles = bool(user_config.get("show_bubbles", True))
         self._lock_position = bool(user_config.get("lock_position", False))
+        self._quota_alerts = bool(user_config.get("quota_alerts", True))
 
         self._dragging = False
         self._drag_moved = False
@@ -197,12 +353,16 @@ class GeminiPetWindow(QWidget):
         self.popover = ControlPopover(port=port)
         self.popover.preview_state.connect(self._preview_state)
         self.popover.clear_tasks.connect(self._clear_all_tasks)
+        self.popover.refresh_quota.connect(self._refresh_quota_now)
+        self.popover.switch_account.connect(self._switch_quota_account)
 
         self._init_window()
         self._init_tray()
         self._apply_geometry()
 
         self.state_changed_signal.connect(self._refresh_state_immediately)
+        self.quota_updated_signal.connect(self._refresh_quota_ui)
+        self.quota_alert_signal.connect(self._on_quota_alert)
 
         self._anim_timer = QTimer(self)
         self._anim_timer.timeout.connect(self._on_frame)
@@ -211,6 +371,10 @@ class GeminiPetWindow(QWidget):
         self._state_timer = QTimer(self)
         self._state_timer.timeout.connect(self._sync_state)
         self._state_timer.start(250)
+
+        self._countdown_timer = QTimer(self)
+        self._countdown_timer.timeout.connect(self._refresh_quota_ui_if_visible)
+        self._countdown_timer.start(1000)
 
         # Greet user softly on launch
         QTimer.singleShot(
@@ -438,9 +602,45 @@ class GeminiPetWindow(QWidget):
             self.popover.hide()
         else:
             self.popover.update_status(self._current_resolved)
+            self._refresh_quota_ui()
             self.popover.position_near(self.frameGeometry())
             self.popover.show()
             self.popover.raise_()
+
+    def _refresh_quota_ui(self) -> None:
+        if self.quota_monitor is not None:
+            self.popover.update_quota(self.quota_monitor.get_view())
+
+    def _refresh_quota_ui_if_visible(self) -> None:
+        if self.popover.isVisible() and self.quota_monitor is not None:
+            self.popover.update_quota(self.quota_monitor.get_view())
+
+    def _refresh_quota_now(self) -> None:
+        if self.quota_monitor is not None:
+            self.quota_monitor.refresh_now()
+
+    def _switch_quota_account(self) -> None:
+        if self.quota_monitor is not None:
+            self.quota_monitor.switch_active_account()
+            self._refresh_quota_ui()
+
+    def _on_quota_alert(self, state: str, title: str, message: str) -> None:
+        self.store.update(
+            state=state,
+            title=title,
+            message=message,
+            session_id="quota-alert",
+            source="quota",
+            ttl=None if state == "waiting" else 9.0,
+        )
+        self._sync_state()
+
+    def _toggle_quota_alerts(self, checked: bool) -> None:
+        self._quota_alerts = checked
+        self.user_config["quota_alerts"] = checked
+        save_user_config(self.user_config)
+        if self.quota_monitor is not None:
+            self.quota_monitor.set_alerts_enabled(checked)
 
     def _preview_state(self, state: str) -> None:
         meta = STATES[state]
@@ -553,6 +753,17 @@ class GeminiPetWindow(QWidget):
         lock_act.setChecked(self._lock_position)
         lock_act.triggered.connect(self._toggle_lock)
         menu.addAction(lock_act)
+
+        if self.quota_monitor is not None:
+            quota_alert_act = QAction("额度与重置提醒", menu)
+            quota_alert_act.setCheckable(True)
+            quota_alert_act.setChecked(self._quota_alerts)
+            quota_alert_act.triggered.connect(self._toggle_quota_alerts)
+            menu.addAction(quota_alert_act)
+
+            refresh_q_act = QAction("立即刷新额度", menu)
+            refresh_q_act.triggered.connect(self._refresh_quota_now)
+            menu.addAction(refresh_q_act)
 
         menu.addSeparator()
 

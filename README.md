@@ -27,6 +27,7 @@ A lightweight, Codex-Pets-style **transparent desktop companion** built with **P
 - **Native Antigravity Hooks + auto-launch**: Opening Antigravity automatically wakes Gemi up (detached, single-instance guarded) and syncs her animation live with `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, and `Stop`!
 - **Gemini CLI Hooks supported**: Also ships with a hook bridge for `gemini` CLI (`~/.gemini/settings.json`).
 - **Multi-task priority resolver** (like Codex Pets): `waiting > error > working > thinking > completed > idle > sleeping`, with task count pill when 2+ sessions run concurrently.
+- **Quota monitor & dual-account reset countdowns** (via official `agy usage --json`): Shows live 5-hour / weekly progress bars and exact reset countdowns inside the double-click panel, sends smart alerts (≤20% low, ≤5% critical, ≤15m before reset, reset completed), and remembers the **other account's** last snapshot & exact `reset_time` so you get pinged when it's ready to switch back (zero tokens, zero credential access!).
 - **Zero-clutter interactions**: Drag anywhere (remembers position), click to pat or dismiss alerts, double-click for the compact status/preview panel, right-click or tray icon to resize (`75%–150%`), toggle always-on-top, lock position, or mute bubbles.
 - **Bring your own character**: Includes [`scripts/build_video_sprites.py`](scripts/build_video_sprites.py) to convert any green-screen `#00FF00` `.mp4` clip into a jitter-free, despilled transparent WebP loop via `ffmpeg`.
 
@@ -83,6 +84,17 @@ Maps `BeforeAgent`, `BeforeTool`, `AfterTool`, `Notification`, `AfterAgent`, and
 
 ---
 
+## Quota Monitor & Dual-Account Reset Alerts / 额度监控与双账号倒计时
+
+If `agy` CLI is installed, Gemi silently polls the officially documented `agy usage --json` every 3 minutes (zero tokens consumed, zero credentials read):
+- **Double-click Gemi** to see color-coded `Gemini 5h` / `Gemini Weekly` progress bars, `Claude/GPT 5h` summary, and exact reset countdowns.
+- **Dual-account tracking**: Click `账号 A ⇄` in the panel after switching accounts. Gemi stores only local labels, last percentages, and absolute UTC `reset_time` timestamps in `data/quota_accounts.json` — so even while the other account is signed out locally, Gemi notifies you the moment its reset window arrives.
+- **Alert triggers** (toggleable via right-click → `额度与重置提醒`):
+  - `5h ≤ 20%` low warning · `5h ≤ 5%` critical warning · `≤ 15 min` before reset · reset completed / other account ready.
+- **HTTP endpoint**: `GET http://127.0.0.1:47621/quota`
+
+---
+
 ## Local HTTP API & File Watcher
 
 Default endpoint: `http://127.0.0.1:47621`
@@ -127,6 +139,7 @@ gemini-pet/
 ├── docs/preview.png          # README showcase banner
 ├── gemini_pet/
 │   ├── config.py             # States, priorities, theme colors & paths
+│   ├── quota.py              # Official `agy usage --json` monitor & alerts
 │   ├── state.py              # Multi-session priority state store
 │   ├── server.py             # Localhost HTTP API + status.json watcher
 │   ├── sprite_engine.py      # WebP / PNG-sequence animation & particle engine

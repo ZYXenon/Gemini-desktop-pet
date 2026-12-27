@@ -14,6 +14,7 @@ os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from gemini_pet.config import DEFAULT_HOST, DEFAULT_PORT  # noqa: E402
+from gemini_pet.quota import QuotaMonitor  # noqa: E402
 from gemini_pet.server import PetControlServer  # noqa: E402
 from gemini_pet.state import PetStateStore, load_user_config  # noqa: E402
 from gemini_pet.ui.pet_window import GeminiPetWindow  # noqa: E402
@@ -46,13 +47,19 @@ def main() -> int:
     sleep_timeout = float(args.sleep_timeout if args.sleep_timeout is not None else cfg.get("sleep_timeout", 120.0))
 
     store = PetStateStore(sleep_timeout=sleep_timeout)
-    window = GeminiPetWindow(store=store, user_config=cfg, port=port)
+    quota_monitor = QuotaMonitor(enabled_alerts=bool(cfg.get("quota_alerts", True)))
+    window = GeminiPetWindow(store=store, user_config=cfg, port=port, quota_monitor=quota_monitor)
+
+    quota_monitor._on_update = window.quota_updated_signal.emit
+    quota_monitor._on_alert = window.quota_alert_signal.emit
+    quota_monitor.start()
 
     server = PetControlServer(
         store=store,
         host=DEFAULT_HOST,
         port=port,
         on_state_change=window.state_changed_signal.emit,
+        quota_monitor=quota_monitor,
     )
     server.start()
     if not server.started_ok and server.bind_error:
@@ -60,6 +67,7 @@ def main() -> int:
 
     window.show()
     exit_code = app.exec()
+    quota_monitor.stop()
     server.stop()
     return exit_code
 
