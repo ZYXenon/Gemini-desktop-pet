@@ -1,0 +1,158 @@
+# ✦ Hajimi — Gemini / Antigravity Desktop Pet
+
+[![License: MIT](https://img.shields.io/badge/Code-MIT-indigo.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
+[![PySide6](https://img.shields.io/badge/UI-PySide6-41CD52.svg)](https://doc.qt.io/qtforpython-6/)
+
+A lightweight, Codex-Pets-style **transparent desktop companion** built with **Python + PySide6**, featuring **7 custom seamless-loop animated states** (powered by transparent WebP loops), **native Antigravity & Gemini CLI lifecycle hooks**, multi-session priority scheduling, and a local HTTP API — **zero `GEMINI_API_KEY` required**.
+
+> **仿 Codex Pets 风格的桌面状态联动宠物（哈基米版）**：原生透明无边框置顶 + 7 套真·逐帧无缝循环动画 + **打开 Antigravity 自动唤醒并实时联动动作** + 支持 Gemini CLI Hooks 与任意本地脚本 HTTP 调用，无需 `GEMINI_API_KEY`。
+
+![Hajimi 7 Animated States](docs/preview.png)
+
+*(Left to right: `idle` · `thinking` · `working` · `waiting` · `completed` · `error` · `sleeping`)*
+
+---
+
+## Features / 核心特性
+
+- **7 custom seamless-loop animations** (61 transparent frames each, loaded directly from portable `assets/sprites/*_anim.webp` — no raw videos committed)
+  - `idle` 待机：微笑站姿、自然眨眼、呆毛与猫尾轻摆
+  - `thinking` 思考中：托腮歪头、异色瞳上瞥、小 `o` 嘴思索
+  - `working` 执行中：眉头微蹙、双手抬起有节奏敲键盘
+  - `waiting` 等待确认：元气笑眼、举手热情挥手 + 常驻提醒气泡
+  - `completed` 已完成：双手张开原地高高跳起、`> <` 开心笑眼 + 长发飘扬
+  - `error` 出错了：吓一跳缩肩、猫耳压平、双手捂脸惊呼炸毛
+  - `sleeping` 休眠中：星星睡帽被窝深呼吸起伏，闲置 2 分钟自动入睡
+- **Native Antigravity Hooks + auto-launch**: Opening Antigravity automatically wakes Hajimi up (detached, single-instance guarded) and syncs her animation live with `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, and `Stop`!
+- **Gemini CLI Hooks supported**: Also ships with a hook bridge for `gemini` CLI (`~/.gemini/settings.json`).
+- **Multi-task priority resolver** (like Codex Pets): `waiting > error > working > thinking > completed > idle > sleeping`, with task count pill when 2+ sessions run concurrently.
+- **Zero-clutter interactions**: Drag anywhere (remembers position), click to pat or dismiss alerts, double-click for the compact status/preview panel, right-click or tray icon to resize (`75%–150%`), toggle always-on-top, lock position, or mute bubbles.
+- **Bring your own character**: Includes [`scripts/build_video_sprites.py`](scripts/build_video_sprites.py) to convert any green-screen `#00FF00` `.mp4` clip into a jitter-free, despilled transparent WebP loop via `ffmpeg`.
+
+---
+
+## Quick Start / 快速开始
+
+```bash
+git clone https://github.com/<your-username>/gemini-pet.git
+cd gemini-pet
+pip install -r requirements.txt
+python main.py
+```
+
+On Windows, you can also double-click **`start.bat`** to launch silently without a console window.
+
+Preview all 7 states in sequence:
+
+```bash
+python scripts/demo_states.py cycle
+```
+
+---
+
+## Connect Antigravity (Recommended / 推荐)
+
+Install global lifecycle hooks into `~/.gemini/config/hooks.json` (auto-backs up existing config to `.json.bak` and preserves all other hooks):
+
+```bash
+python scripts/install_antigravity_hooks.py install
+```
+
+Once installed:
+- Starting a new Antigravity session **auto-launches Hajimi** in the bottom-right corner if she isn't already running (with a single-instance guard & cooldown lockfile).
+- Every model call, tool run, `ask_question` prompt, error, and turn completion drives her animation live.
+- If the pet is closed, hooks time out silently in `0.25s` and never block Antigravity.
+
+Manage hooks:
+
+```bash
+python scripts/install_antigravity_hooks.py status
+python scripts/install_antigravity_hooks.py uninstall
+```
+
+---
+
+## Connect Gemini CLI (Optional / 可选)
+
+```bash
+python scripts/install_gemini_hooks.py install
+```
+
+Maps `BeforeAgent`, `BeforeTool`, `AfterTool`, `Notification`, `AfterAgent`, and `SessionEnd` in `~/.gemini/settings.json` (auto-backup included).
+
+---
+
+## Local HTTP API & File Watcher
+
+Default endpoint: `http://127.0.0.1:47621`
+
+```powershell
+# Update state
+Invoke-RestMethod -Uri "http://127.0.0.1:47621/state" -Method Post `
+  -ContentType "application/json" `
+  -Body '{"state":"working","title":"MyTask","message":"Building project...","session_id":"job-1"}'
+
+# Clear session
+Invoke-RestMethod -Uri "http://127.0.0.1:47621/clear" -Method Post `
+  -ContentType "application/json" -Body '{"session_id":"job-1"}'
+```
+
+Or simply write JSON to `data/status.json` (`{"state":"waiting","title":"Script","message":"Need confirmation"}`).
+
+---
+
+## Make Your Own Animated Pet / 制作专属角色动画
+
+1. Prepare a `#00FF00` green-screen `.mp4` clip (tip: use Image-to-Video with **first frame = last frame** for a seamless loop, fixed camera, no shadow/text).
+2. Ensure `ffmpeg` is installed on your machine.
+3. Run:
+
+```bash
+python scripts/build_video_sprites.py path/to/your_idle.mp4 --state idle --fps 12
+```
+
+This automatically extracts frames, chroma-keys and despills green fringes, locks a single union bounding box across all frames (zero jitter), and outputs `assets/sprites/<state>_anim.webp`. Restart `main.py` and your new character is live!
+
+---
+
+## Project Structure
+
+```text
+gemini-pet/
+├── assets/
+│   ├── sprites/*_anim.webp   # 7 portable transparent animated loops (61 frames each)
+│   ├── spritesheet.png       # Static fallback atlas
+│   └── manifest.json
+├── docs/preview.png          # README showcase banner
+├── gemini_pet/
+│   ├── config.py             # States, priorities, theme colors & paths
+│   ├── state.py              # Multi-session priority state store
+│   ├── server.py             # Localhost HTTP API + status.json watcher
+│   ├── sprite_engine.py      # WebP / PNG-sequence animation & particle engine
+│   ├── hooks/
+│   │   ├── antigravity_hook.py   # Antigravity hooks + auto-launcher
+│   │   └── gemini_cli_hook.py    # Gemini CLI hooks bridge
+│   └── ui/
+│       ├── bubble.py         # Frosted floating status speech bubble
+│       └── pet_window.py     # Frameless transparent window, popover & tray
+├── scripts/
+│   ├── build_video_sprites.py
+│   ├── build_sprites.py
+│   ├── build_hajimi_sprites.py
+│   ├── install_antigravity_hooks.py
+│   ├── install_gemini_hooks.py
+│   └── demo_states.py
+├── main.py
+├── start.bat
+├── requirements.txt
+├── LICENSE
+└── ASSETS_NOTICE.md
+```
+
+---
+
+## Platform & License Notes
+
+- **Platform**: Primarily tested on **Windows 10/11** (`PySide6` runs on macOS and Linux too via `python main.py`; `start.bat` is Windows-only).
+- **License**: Source code is licensed under [MIT](LICENSE). Artwork under `assets/` is **unofficial non-commercial fan art** — please read [ASSETS_NOTICE.md](ASSETS_NOTICE.md) before redistributing.

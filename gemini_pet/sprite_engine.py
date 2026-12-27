@@ -1,0 +1,633 @@
+"""Sprite loader + procedural 60 FPS animation & Gemini particle engine."""
+
+from __future__ import annotations
+
+import json
+import math
+import random
+from dataclasses import dataclass
+from typing import Dict, List
+
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+
+from gemini_pet.config import ASSETS_DIR, MANIFEST_PATH, SPRITE_CELL_SIZE, SPRITESHEET_PATH, SPRITES_DIR, STATE_ORDER, STATES
+
+
+@dataclass
+class Particle:
+    kind: str  # "sparkle", "dot", "z", "confetti"
+    x: float
+    y: float
+    vx: float
+    vy: float
+    size: float
+    age: float
+    life: float
+    color: QColor
+    rotation: float = 0.0
+    vrot: float = 0.0
+
+
+def draw_four_point_star(painter: QPainter, cx: float, cy: float, radius: float, color: QColor, rotation_deg: float = 0.0) -> None:
+    """Draw a crisp Gemini-style 4-point star sparkle."""
+    painter.save()
+    painter.translate(cx, cy)
+    if rotation_deg:
+        painter.rotate(rotation_deg)
+    inner = radius * 0.28
+    path = QPainterPath()
+    path.moveTo(0, -radius)
+    path.quadTo(inner * 0.5, -inner * 0.5, radius, 0)
+    path.quadTo(inner * 0.5, inner * 0.5, 0, radius)
+    path.quadTo(-inner * 0.5, inner * 0.5, -radius, 0)
+    path.quadTo(-inner * 0.5, -inner * 0.5, 0, -radius)
+    path.closeSubpath()
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(color)
+    painter.drawPath(path)
+    painter.restore()
+
+
+class SpriteEngine:
+    """Handles sprite loading, smooth state kinematics, cursor lean, and vector particles."""
+
+    def __init__(self) -> None:
+        self._pixmaps: Dict[str, QPixmap] = {}
+        self._animations: Dict[str, List[QPixmap]] = {}
+        self._anim_fps: Dict[str, float] = {}
+        self._anim_clock: float = 0.0
+        self._dedicated_states: set[str] = set()
+        self._particles: List[Particle] = []
+        self._spawn_acc = 0.0
+        self._time = 0.0
+        self._pat_timer = 0.0
+        self._pat_duration = 0.55
+        self._last_state = "idle"
+        self._cursor_dx = 0.0  # -1..1 normalized offset from pet center
+        self._cursor_dy = 0.0
+        self._smooth_dx = 0.0
+        self._smooth_dy = 0.0
+        self._load_sprites()
+
+    def _load_sprites(self) -> None:
+        # 1. Load multi-frame PNG sequence when available (assets/frames/<state>/)
+        frames_root = ASSETS_DIR / "frames"
+        if frames_root.exists():
+            for state in STATE_ORDER:
+                sdir = frames_root / state
+                if not sdir.is_dir():
+                    continue
+                files = sorted(sdir.glob("frame_*.png"))
+                if not files:
+                    continue
+                frames: List[QPixmap] = []
+                for fp in files:
+                    pm = QPixmap(str(fp))
+                    if not pm.isNull():
+                        frames.append(pm)
+                if frames:
+                    self._animations[state] = frames
+                    fps = 12.0
+                    meta_path = sdir / "meta.json"
+                    if meta_path.exists():
+                        try:
+                            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                            fps = float(meta.get("fps", 12.0) or 12.0)
+                        except Exception:
+                            fps = 12.0
+                    self._anim_fps[state] = max(4.0, min(60.0, fps))
+                    self._pixmaps[state] = frames[0]
+                    self._dedicated_states.add(state)
+
+        # 2. Load portable animated transparent WebP loops (assets/sprites/<state>_anim.webp)
+        #    so fresh git clones work out-of-the-box without committing raw videos or 400+ PNGs!
+        for state in STATE_ORDER:
+            if state in self._animations:
+                continue
+            webp_path = SPRITES_DIR / f"{state}_anim.webp"
+            if not webp_path.exists():
+                continue
+            frames, fps = self._load_webp_frames(webp_path)
+            if frames:
+                self._animations[state] = frames
+                self._anim_fps[state] = fps
+                self._pixmaps[state] = frames[0]
+                self._dedicated_states.add(state)
+
+        # 3. Prefer individual high-res PNGs, fall back to packed spritesheet atlas
+        for state in STATE_ORDER:
+            if state in self._pixmaps:
+                continue
+            path = SPRITES_DIR / f"{state}.png"
+            if path.exists():
+                pm = QPixmap(str(path))
+                if not pm.isNull():
+                    self._pixmaps[state] = pm
+                    self._dedicated_states.add(state)
+
+        if len(self._pixmaps) < len(STATE_ORDER) and SPRITESHEET_PATH.exists():
+            sheet = QPixmap(str(SPRITESHEET_PATH))
+            if not sheet.isNull():
+                for idx, state in enumerate(STATE_ORDER):
+                    if state not in self._pixmaps:
+                        crop = sheet.copy(idx * SPRITE_CELL_SIZE, 0, SPRITE_CELL_SIZE, SPRITE_CELL_SIZE)
+                        if not crop.isNull():
+                            self._pixmaps[state] = crop
+
+    @staticmethod
+    def _load_webp_frames(path) -> tuple[List[QPixmap], float]:
+        frames: List[QPixmap] = []
+        durations: List[int] = []
+        try:
+            from PIL import Image, ImageSequence
+
+            with Image.open(path) as im:
+                for frame in ImageSequence.Iterator(im):
+                    rgba = frame.convert("RGBA")
+                    data = rgba.tobytes("raw", "RGBA")
+                    qimg = QImage(data, rgba.width, rgba.height, rgba.width * 4, QImage.Format.Format_RGBA8888).copy()
+                    pm = QPixmap.fromImage(qimg)
+                    if not pm.isNull():
+                        frames.append(pm)
+                    dur = int(frame.info.get("duration") or im.info.get("duration") or 83)
+                    durations.append(max(20, dur))
+        except Exception:
+            return [], 12.0
+        if not frames:
+            return [], 12.0
+        avg_ms = sum(durations) / len(durations)
+        fps = max(4.0, min(60.0, 1000.0 / avg_ms))
+        return frames, fps
+
+    def reload_sprites(self) -> None:
+        self._pixmaps.clear()
+        self._animations.clear()
+        self._anim_fps.clear()
+        self._dedicated_states.clear()
+        self._load_sprites()
+
+    def set_cursor_offset(self, dx: float, dy: float) -> None:
+        self._cursor_dx = max(-1.0, min(1.0, dx))
+        self._cursor_dy = max(-1.0, min(1.0, dy))
+
+    def trigger_pat(self) -> None:
+        """Play a cheerful squish-and-bounce burst when user clicks/pats the pet."""
+        self._pat_timer = self._pat_duration
+        colors = [QColor("#4285F4"), QColor("#8B5CF6"), QColor("#EC4899"), QColor("#FBBF24")]
+        for _ in range(7):
+            angle = random.uniform(-math.pi * 0.9, -math.pi * 0.1)
+            speed = random.uniform(42, 86)
+            self._particles.append(
+                Particle(
+                    kind="sparkle",
+                    x=random.uniform(-20, 20),
+                    y=random.uniform(-35, -10),
+                    vx=math.cos(angle) * speed,
+                    vy=math.sin(angle) * speed,
+                    size=random.uniform(5.0, 9.5),
+                    age=0.0,
+                    life=random.uniform(0.55, 0.95),
+                    color=random.choice(colors),
+                    rotation=random.uniform(0, 90),
+                    vrot=random.uniform(-120, 120),
+                )
+            )
+
+    def burst_celebration(self) -> None:
+        colors = [QColor("#10B981"), QColor("#4285F4"), QColor("#8B5CF6"), QColor("#EC4899"), QColor("#FBBF24")]
+        for _ in range(18):
+            angle = random.uniform(-math.pi * 0.92, -math.pi * 0.08)
+            speed = random.uniform(55, 130)
+            self._particles.append(
+                Particle(
+                    kind=random.choice(["confetti", "sparkle"]),
+                    x=random.uniform(-22, 22),
+                    y=random.uniform(-42, -18),
+                    vx=math.cos(angle) * speed,
+                    vy=math.sin(angle) * speed - 20,
+                    size=random.uniform(4.5, 8.0),
+                    age=0.0,
+                    life=random.uniform(0.9, 1.5),
+                    color=random.choice(colors),
+                    rotation=random.uniform(0, 360),
+                    vrot=random.uniform(-260, 260),
+                )
+            )
+
+    def step(self, dt: float, state: str) -> None:
+        self._time += dt
+        if state != self._last_state:
+            if state == "completed":
+                self.burst_celebration()
+            self._anim_clock = 0.0
+            self._last_state = state
+        else:
+            self._anim_clock += dt
+
+        if self._pat_timer > 0.0:
+            self._pat_timer = max(0.0, self._pat_timer - dt)
+
+        # Smoothly follow cursor
+        lerp = min(1.0, dt * 6.5)
+        self._smooth_dx += (self._cursor_dx - self._smooth_dx) * lerp
+        self._smooth_dy += (self._cursor_dy - self._smooth_dy) * lerp
+
+        # Spawn state-driven ambient particles
+        self._spawn_acc += dt
+        if state == "thinking" and self._spawn_acc >= 0.65:
+            self._spawn_acc = 0.0
+            self._particles.append(
+                Particle(
+                    kind="sparkle",
+                    x=random.uniform(18, 42),
+                    y=random.uniform(-48, -22),
+                    vx=random.uniform(-8, 12),
+                    vy=random.uniform(-26, -16),
+                    size=random.uniform(5.0, 8.5),
+                    age=0.0,
+                    life=1.2,
+                    color=random.choice([QColor("#8B5CF6"), QColor("#4285F4"), QColor("#C084FC")]),
+                    vrot=65.0,
+                )
+            )
+        elif state == "working" and self._spawn_acc >= 0.28:
+            self._spawn_acc = 0.0
+            self._particles.append(
+                Particle(
+                    kind="sparkle" if random.random() < 0.5 else "dot",
+                    x=random.uniform(-40, 40),
+                    y=random.uniform(-14, 18),
+                    vx=random.uniform(-20, 20),
+                    vy=random.uniform(-50, -28),
+                    size=random.uniform(3.2, 6.2),
+                    age=0.0,
+                    life=0.68,
+                    color=random.choice([QColor("#4285F4"), QColor("#60A5FA"), QColor("#8B5CF6"), QColor("#EC4899")]),
+                    vrot=95.0,
+                )
+            )
+        elif state == "sleeping" and self._spawn_acc >= 1.35:
+            self._spawn_acc = 0.0
+            self._particles.append(
+                Particle(
+                    kind="z",
+                    x=random.uniform(18, 28),
+                    y=-34,
+                    vx=11.0,
+                    vy=-20.0,
+                    size=random.uniform(10.0, 14.0),
+                    age=0.0,
+                    life=2.1,
+                    color=QColor("#93C5FD"),
+                )
+            )
+        elif state == "idle" and self._spawn_acc >= 2.8:
+            self._spawn_acc = 0.0
+            self._particles.append(
+                Particle(
+                    kind="sparkle",
+                    x=random.choice([-38, 38]) + random.uniform(-6, 6),
+                    y=random.uniform(-34, -10),
+                    vx=random.uniform(-4, 4),
+                    vy=random.uniform(-14, -8),
+                    size=random.uniform(4.5, 6.5),
+                    age=0.0,
+                    life=1.2,
+                    color=random.choice([QColor("#818CF8"), QColor("#A78BFA"), QColor("#F472B6")]),
+                    vrot=45.0,
+                )
+            )
+
+        # Advance particles
+        alive: List[Particle] = []
+        for p in self._particles:
+            p.age += dt
+            if p.age >= p.life:
+                continue
+            if p.kind == "confetti":
+                p.vy += 155.0 * dt
+                p.vx *= 0.985
+            elif p.kind == "sparkle" and p.vy < 0:
+                p.vy += 18.0 * dt
+            p.x += p.vx * dt
+            p.y += p.vy * dt
+            p.rotation += p.vrot * dt
+            alive.append(p)
+        self._particles = alive
+
+    def _compute_transform(self, state: str, scale: float) -> tuple[float, float, float, float, float]:
+        """Returns (offset_x, offset_y, scale_x, scale_y, rotation_deg)."""
+        t = self._time
+        ox = 0.0
+        oy = 0.0
+        sx = 1.0
+        sy = 1.0
+        rot = 0.0
+
+        if state == "idle":
+            bob = math.sin(t * 2.1)
+            oy = bob * 3.0 * scale
+            sx = 1.0 - bob * 0.015
+            sy = 1.0 + bob * 0.018
+            ox += self._smooth_dx * 5.0 * scale
+            rot += self._smooth_dx * 3.5
+
+        elif state == "sleeping":
+            breath = math.sin(t * 1.15)
+            oy = (3.5 + breath * 1.6) * scale
+            sx = 1.03 - breath * 0.022
+            sy = 0.96 + breath * 0.025
+            rot = -2.0 + math.sin(t * 0.6) * 1.2
+
+        elif state == "thinking":
+            tilt = math.sin(t * 1.9)
+            oy = math.sin(t * 2.6) * 2.8 * scale
+            rot = tilt * 4.5 + self._smooth_dx * 3.0
+            ox += self._smooth_dx * 4.0 * scale
+            sx = 1.0 - math.sin(t * 2.6) * 0.012
+            sy = 1.0 + math.sin(t * 2.6) * 0.014
+
+        elif state == "working":
+            beat = abs(math.sin(t * 7.2))
+            oy = -beat * 4.5 * scale
+            sx = 1.03 - beat * 0.045
+            sy = 0.97 + beat * 0.045
+            rot = math.sin(t * 7.2) * 2.6
+            ox += self._smooth_dx * 3.0 * scale
+
+        elif state == "waiting":
+            pulse = math.sin(t * 6.0)
+            oy = -abs(pulse) * 6.5 * scale
+            rot = math.sin(t * 4.2) * 5.5
+            sx = 1.0 + pulse * 0.028
+            sy = 1.0 - pulse * 0.024
+
+        elif state == "completed":
+            hop = abs(math.sin(t * 5.4))
+            oy = -hop * 12.0 * scale
+            sx = 1.05 - hop * 0.075
+            sy = 0.95 + hop * 0.085
+            rot = math.sin(t * 5.4) * 5.0
+
+        elif state == "error":
+            shake = math.sin(t * 28.0) * max(0.0, math.sin(t * 2.2) ** 2)
+            ox = shake * 4.5 * scale
+            oy = math.sin(t * 4.0) * 1.6 * scale
+            rot = shake * 4.0
+
+        # Add playful pat bounce on top of any state
+        if self._pat_timer > 0.0:
+            p = 1.0 - (self._pat_timer / self._pat_duration)
+            bounce = math.sin(p * math.pi * 2.0) * (1.0 - p)
+            oy -= abs(math.sin(p * math.pi)) * 12.0 * scale
+            sx *= 1.0 - bounce * 0.14
+            sy *= 1.0 + bounce * 0.16
+
+        return ox, oy, sx, sy, rot
+
+    def paint(
+        self,
+        painter: QPainter,
+        center_x: float,
+        baseline_y: float,
+        state: str,
+        scale: float = 1.0,
+        active_task_count: int = 0,
+        is_hovered: bool = False,
+    ) -> None:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        ox, oy, sx, sy, rot = self._compute_transform(state, scale)
+        meta = STATES.get(state, STATES["idle"])
+        accent = QColor(meta.accent_hex)
+
+        # 1. Soft ambient ground shadow (shrinks subtly as mascot hops higher)
+        hop_ratio = max(0.55, min(1.12, 1.0 + oy / (65.0 * max(scale, 0.5))))
+        shadow_w = 88.0 * scale * hop_ratio
+        if state in self._animations:
+            # Keep shadow crisp and grounded under dedicated frame animations
+            ox = self._smooth_dx * 3.0 * scale
+            oy = 0.0
+            shadow_w = 90.0 * scale
+        shadow_h = 16.0 * scale * hop_ratio
+        shadow_color = QColor(15, 23, 42, 62 if is_hovered else 46)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(shadow_color)
+        painter.drawEllipse(QRectF(center_x + ox * 0.35 - shadow_w / 2, baseline_y - shadow_h / 2, shadow_w, shadow_h))
+
+        # 2. Subtle Gemini pulsing halo behind mascot for active states (delicate when real acting is playing)
+        if state in ("waiting", "working", "thinking", "error", "completed"):
+            pulse = 0.5 + 0.5 * math.sin(self._time * (5.2 if state == "waiting" else 3.0))
+            ring_r = (64.0 + pulse * 8.0) * scale
+            ring_color = QColor(accent)
+            ring_color.setAlpha(int((20 if state in self._animations else 34) + pulse * (22 if state in self._animations else 36)))
+            painter.setBrush(ring_color)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(QPointF(center_x + ox, baseline_y - 82.0 * scale + oy * 0.5), ring_r, ring_r * 0.92)
+
+        # 3. Orbiting Gemini sparkles when thinking
+        if state == "thinking":
+            orbit_cy = baseline_y - 84.0 * scale + oy * 0.6
+            for i in range(3):
+                ang = self._time * 2.4 + i * (math.tau / 3.0)
+                px = center_x + math.cos(ang) * 58.0 * scale
+                py = orbit_cy + math.sin(ang) * 16.0 * scale
+                star_col = [QColor("#4285F4"), QColor("#8B5CF6"), QColor("#EC4899")][i]
+                star_col.setAlpha(210 if math.sin(ang) >= 0 else 120)
+                draw_four_point_star(painter, px, py, (7.5 if math.sin(ang) >= 0 else 5.2) * scale, star_col, ang * 25)
+
+        # 4. Draw the mascot sprite (animated frame loop if present, else static PNG)
+        has_dedicated_loop = state in self._animations
+        anim_key = state if has_dedicated_loop else ("idle" if "idle" in self._animations and state != "sleeping" else None)
+        is_live_loop = anim_key is not None
+        if is_live_loop and anim_key is not None:
+            frames = self._animations[anim_key]
+            fps = self._anim_fps.get(anim_key, 12.0)
+            frame_idx = int(self._anim_clock * fps) % len(frames)
+            pm = frames[frame_idx]
+            if has_dedicated_loop:
+                # Let real Kling choreography speak! Keep only gentle cursor lean and pat bounce.
+                ox = self._smooth_dx * 3.0 * scale
+                oy = 0.0
+                sx = 1.0
+                sy = 1.0
+                rot = self._smooth_dx * 1.6
+                if self._pat_timer > 0.0:
+                    p = 1.0 - (self._pat_timer / self._pat_duration)
+                    bounce = math.sin(p * math.pi * 2.0) * (1.0 - p)
+                    oy -= abs(math.sin(p * math.pi)) * 10.0 * scale
+                    sx *= 1.0 - bounce * 0.10
+                    sy *= 1.0 + bounce * 0.12
+            elif state == "idle":
+                ox *= 0.35
+                oy *= 0.18
+                sx = 1.0
+                sy = 1.0
+                rot *= 0.35
+        else:
+            pm = self._pixmaps.get(state) or self._pixmaps.get("idle")
+
+        sprite_size = 180.0 * scale
+        painter.save()
+        painter.translate(center_x + ox, baseline_y + oy)
+        painter.rotate(rot)
+        painter.scale(sx, sy)
+        if pm is not None and not pm.isNull():
+            target = QRectF(-sprite_size / 2, -sprite_size + 12.0 * scale, sprite_size, sprite_size)
+            painter.drawPixmap(target, pm, QRectF(pm.rect()))
+        else:
+            # Clean procedural fallback if sprites haven't been built yet
+            grad = QLinearGradient(-35 * scale, -110 * scale, 35 * scale, -10 * scale)
+            grad.setColorAt(0.0, QColor("#E0E7FF"))
+            grad.setColorAt(1.0, QColor("#FFFFFF"))
+            painter.setBrush(grad)
+            painter.setPen(QPen(QColor("#312E81"), 3.0 * scale))
+            painter.drawEllipse(QRectF(-44 * scale, -108 * scale, 88 * scale, 96 * scale))
+            draw_four_point_star(painter, 0, -86 * scale, 12 * scale, QColor("#8B5CF6"))
+        painter.restore()
+
+        # 5. Floating vector particles (scaled relative to pet center)
+        p_origin_x = center_x
+        p_origin_y = baseline_y - 72.0 * scale
+        for p in self._particles:
+            ratio = p.age / p.life
+            alpha = int(255 * (1.0 - ratio ** 1.6))
+            col = QColor(p.color)
+            col.setAlpha(max(0, min(255, alpha)))
+            px = p_origin_x + p.x * scale
+            py = p_origin_y + p.y * scale
+            if p.kind == "sparkle":
+                draw_four_point_star(painter, px, py, p.size * scale * (1.0 - 0.35 * ratio), col, p.rotation)
+            elif p.kind == "dot":
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(col)
+                r = p.size * scale * 0.65
+                painter.drawEllipse(QPointF(px, py), r, r)
+            elif p.kind == "confetti":
+                painter.save()
+                painter.translate(px, py)
+                painter.rotate(p.rotation)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(col)
+                w = p.size * scale * 1.1
+                h = p.size * scale * 0.55
+                painter.drawRoundedRect(QRectF(-w / 2, -h / 2, w, h), 1.5, 1.5)
+                painter.restore()
+            elif p.kind == "z":
+                painter.save()
+                font = QFont("Segoe UI", max(8, int(p.size * scale)), QFont.Weight.Bold)
+                painter.setFont(font)
+                painter.setPen(col)
+                painter.drawText(QPointF(px, py), "Z")
+                painter.restore()
+
+        # 5b. Crisp anime state indicator badges ONLY when a state lacks its own dedicated animation/pose
+        if state not in self._dedicated_states and state not in self._animations and state != "idle":
+            self._paint_state_badge(painter, center_x + ox, baseline_y + oy, state, scale)
+
+        # 6. Multi-task count pill on top-left so it never collides with right-side state badges
+        if active_task_count >= 2:
+            pill_w = 24.0 * scale
+            pill_h = 20.0 * scale
+            pill_x = center_x - 74.0 * scale
+            pill_y = baseline_y - 152.0 * scale
+            painter.setPen(QPen(QColor("#FFFFFF"), 1.6 * scale))
+            painter.setBrush(accent)
+            painter.drawRoundedRect(QRectF(pill_x, pill_y, pill_w, pill_h), pill_h / 2, pill_h / 2)
+            font = QFont("Segoe UI", max(8, int(9 * scale)), QFont.Weight.Bold)
+            painter.setFont(font)
+            painter.setPen(QColor("#FFFFFF"))
+            painter.drawText(QRectF(pill_x, pill_y, pill_w, pill_h), Qt.AlignmentFlag.AlignCenter, str(active_task_count))
+
+    def _paint_state_badge(
+        self,
+        painter: QPainter,
+        cx: float,
+        by: float,
+        state: str,
+        scale: float,
+    ) -> None:
+        """Draw crisp pure-vector anime badges for states sharing the base Hajimi sprite."""
+        t = self._time
+        if state in ("waiting", "error"):
+            is_err = state == "error"
+            motion = math.sin(t * 24.0) * 2.4 * scale if is_err else math.sin(t * 7.5) * 4.0 * scale
+            bx = cx + 62.0 * scale + (motion if is_err else 0.0)
+            by_pos = by - 148.0 * scale + (0.0 if is_err else motion)
+            r = 15.0 * scale
+            painter.save()
+            painter.setPen(QPen(QColor("#312E81"), 2.2 * scale))
+            painter.setBrush(QColor("#F87171") if is_err else QColor("#FBBF24"))
+            painter.drawEllipse(QPointF(bx, by_pos), r, r)
+            # Vector "!" glyph
+            painter.setPen(QPen(QColor("#FFFFFF"), 3.0 * scale, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.drawLine(QPointF(bx, by_pos - 6.5 * scale), QPointF(bx, by_pos + 1.5 * scale))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#FFFFFF"))
+            painter.drawEllipse(QPointF(bx, by_pos + 6.5 * scale), 1.9 * scale, 1.9 * scale)
+            if is_err:
+                sx_drop = cx - 54.0 * scale
+                sy_drop = by - 128.0 * scale + math.sin(t * 5.0) * 3.0 * scale
+                drop = QPainterPath()
+                drop.moveTo(sx_drop, sy_drop - 11.0 * scale)
+                drop.quadTo(sx_drop + 8.0 * scale, sy_drop + 4.0 * scale, sx_drop, sy_drop + 9.0 * scale)
+                drop.quadTo(sx_drop - 8.0 * scale, sy_drop + 4.0 * scale, sx_drop, sy_drop - 11.0 * scale)
+                painter.setBrush(QColor("#60A5FA"))
+                painter.setPen(QPen(QColor("#312E81"), 1.6 * scale))
+                painter.drawPath(drop)
+            painter.restore()
+        elif state == "thinking":
+            float_y = math.sin(t * 3.2) * 3.5 * scale
+            bx, by_pos = cx + 62.0 * scale, by - 148.0 * scale + float_y
+            r = 15.0 * scale
+            painter.save()
+            painter.setPen(QPen(QColor("#312E81"), 2.1 * scale))
+            painter.setBrush(QColor("#A78BFA"))
+            painter.drawEllipse(QPointF(bx, by_pos), r, r)
+            # Vector "?" glyph
+            qpath = QPainterPath()
+            qpath.moveTo(bx - 4.0 * scale, by_pos - 4.0 * scale)
+            qpath.quadTo(bx - 4.0 * scale, by_pos - 8.5 * scale, bx + 0.5 * scale, by_pos - 8.2 * scale)
+            qpath.quadTo(bx + 5.0 * scale, by_pos - 7.8 * scale, bx + 4.2 * scale, by_pos - 3.2 * scale)
+            qpath.quadTo(bx + 3.8 * scale, by_pos - 0.5 * scale, bx, by_pos + 1.2 * scale)
+            qpath.lineTo(bx, by_pos + 2.8 * scale)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor("#FFFFFF"), 2.6 * scale, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.drawPath(qpath)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#FFFFFF"))
+            painter.drawEllipse(QPointF(bx, by_pos + 7.2 * scale), 1.8 * scale, 1.8 * scale)
+            painter.restore()
+        elif state == "working":
+            float_y = math.sin(t * 7.2) * 2.2 * scale
+            pw, ph = 38.0 * scale, 22.0 * scale
+            px, py = cx + 44.0 * scale, by - 156.0 * scale + float_y
+            mid_y = py + ph / 2.0
+            mcx = px + pw / 2.0
+            painter.save()
+            painter.setPen(QPen(QColor("#312E81"), 2.0 * scale))
+            painter.setBrush(QColor("#3B82F6"))
+            painter.drawRoundedRect(QRectF(px, py, pw, ph), 8.0 * scale, 8.0 * scale)
+            # Vector "</>" glyph
+            painter.setPen(QPen(QColor("#FFFFFF"), 2.1 * scale, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.drawLine(QPointF(mcx - 7.5 * scale, mid_y - 4.0 * scale), QPointF(mcx - 11.5 * scale, mid_y))
+            painter.drawLine(QPointF(mcx - 11.5 * scale, mid_y), QPointF(mcx - 7.5 * scale, mid_y + 4.0 * scale))
+            painter.drawLine(QPointF(mcx + 2.2 * scale, mid_y - 4.5 * scale), QPointF(mcx - 2.2 * scale, mid_y + 4.5 * scale))
+            painter.drawLine(QPointF(mcx + 7.5 * scale, mid_y - 4.0 * scale), QPointF(mcx + 11.5 * scale, mid_y))
+            painter.drawLine(QPointF(mcx + 11.5 * scale, mid_y), QPointF(mcx + 7.5 * scale, mid_y + 4.0 * scale))
+            painter.restore()
+        elif state == "completed":
+            bounce = abs(math.sin(t * 5.4)) * 5.0 * scale
+            bx, by_pos = cx + 62.0 * scale, by - 148.0 * scale - bounce
+            r = 15.0 * scale
+            painter.save()
+            painter.setPen(QPen(QColor("#312E81"), 2.1 * scale))
+            painter.setBrush(QColor("#10B981"))
+            painter.drawEllipse(QPointF(bx, by_pos), r, r)
+            # Vector checkmark glyph
+            painter.setPen(QPen(QColor("#FFFFFF"), 2.8 * scale, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.drawLine(QPointF(bx - 5.8 * scale, by_pos + 0.5 * scale), QPointF(bx - 1.5 * scale, by_pos + 5.0 * scale))
+            painter.drawLine(QPointF(bx - 1.5 * scale, by_pos + 5.0 * scale), QPointF(bx + 6.5 * scale, by_pos - 4.5 * scale))
+            painter.restore()

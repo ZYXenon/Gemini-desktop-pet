@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Local runtime state
+data/
+*.bak
+*.log
+
+# Heavy intermediate media (portable assets/sprites/*_anim.webp are committed instead)
+assets/videos/
+assets/frames/
+assets/raw/
+assets/raw_hajimi/
+assets/raw_old_mochi/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

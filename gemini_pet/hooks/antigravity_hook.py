@@ -1,0 +1,305 @@
+"""Antigravity lifecycle hook bridge for Gemini Desktop Pet (Hajimi).
+
+- Strictly obeys Antigravity's protojson stdout contract (camelCase input,
+  exact per-event JSON output).
+- Auto-launches the desktop pet window (detached via pythonw.exe) on
+  SessionStart when port 47621 is not already listening, guarded by a cooldown
+  lockfile so duplicates are never spawned.
+- Uses ultra-short timeouts (0.25s) so it never slows down Antigravity.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+DATA_DIR = PROJECT_ROOT / "data"
+LOCK_FILE = DATA_DIR / ".autostart.lock"
+DEFAULT_PORT = 47621
+AUTOSTART_COOLDOWN_SECONDS = 20.0
+
+
+def _short(text: Any, limit: int = 38) -> str:
+    s = " ".join(str(text or "").split())
+    return s[: limit - 1] + "…" if len(s) > limit else s
+
+
+def _is_port_open(port: int, timeout: float = 0.12) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _find_pythonw() -> str:
+    sibling = Path(sys.executable).with_name("pythonw.exe")
+    if sibling.exists():
+        return str(sibling)
+    on_path = shutil.which("pythonw")
+    if on_path:
+        return on_path
+    return sys.executable
+
+
+def _autostart_pet_if_needed(port: int) -> bool:
+    """Launch Hajimi detached when Antigravity starts a session and pet isn't running."""
+    if _is_port_open(port):
+        return False
+
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    if LOCK_FILE.exists():
+        try:
+            last = float(LOCK_FILE.read_text(encoding="utf-8").strip() or "0")
+            if now - last < AUTOSTART_COOLDOWN_SECONDS:
+                return False
+        except Exception:
+            pass
+    try:
+        LOCK_FILE.write_text(str(now), encoding="utf-8")
+    except Exception:
+        pass
+
+    pyw = _find_pythonw()
+    main_py = str(PROJECT_ROOT / "main.py")
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
+    try:
+        subprocess.Popen(
+            [pyw, main_py, "--port", str(port)],
+            cwd=str(PROJECT_ROOT),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=creationflags,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _friendly_tool_label(tool_name: str, args: dict | None) -> str:
+    mapping = {
+        "run_command": "执行命令",
+        "read_file": "读取文件",
+        "write_file": "写入文件",
+        "edit_file": "修改代码",
+        "search_web": "联网搜索",
+        "invoke_subagent": "调用子智能体",
+        "call_mcp_tool": "调用 MCP 工具",
+        "ask_question": "等待你做选择",
+        "list_resources": "读取资源列表",
+        "read_resource": "读取资源",
+    }
+    label = mapping.get(tool_name, f"调用 {tool_name}" if tool_name else "执行任务")
+    if isinstance(args, dict):
+        if tool_name == "run_command" and args.get("toolSummary"):
+            return f"{label}：{_short(args['toolSummary'], 22)}"
+        for key in ("Path", "query", "ToolName", "Role"):
+            val = args.get(key)
+            if val:
+                txt = Path(str(val)).name if key == "Path" else str(val)
+                return f"{label}：{_short(txt, 22)}"
+    return label
+
+
+def _project_title(payload: Dict[str, Any]) -> str:
+    ws = payload.get("workspacePaths")
+    if isinstance(ws, list) and ws:
+        return Path(str(ws[0])).name or "Antigravity"
+    cwd = payload.get("cwd")
+    if cwd:
+        return Path(str(cwd)).name or "Antigravity"
+    return "Antigravity"
+
+
+def _post(port: int, path: str, body: dict, timeout: float = 0.25) -> None:
+    url = f"http://127.0.0.1:{port}{path}"
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout):
+            pass
+    except Exception:
+        return
+
+
+def _stdout_for_event(event: str) -> dict:
+    if event == "PreToolUse":
+        return {"decision": "allow"}
+    if event == "Stop":
+        return {"decision": ""}
+    if event in ("SessionStart", "PreInvocation", "PostInvocation"):
+        return {"injectSteps": []}
+    return {}
+
+
+def main() -> int:
+    event_arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    port = int(os.environ.get("GEMINI_PET_PORT", DEFAULT_PORT))
+
+    raw = ""
+    try:
+        if not sys.stdin.isatty():
+            raw = sys.stdin.read()
+    except Exception:
+        raw = ""
+
+    payload: Dict[str, Any] = {}
+    if raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                payload = parsed
+        except Exception:
+            payload = {}
+
+    event = event_arg or str(payload.get("hookEventName") or "")
+    session_id = str(payload.get("conversationId") or "antigravity")
+    title = _project_title(payload)
+
+    try:
+        if event == "SessionStart":
+            _autostart_pet_if_needed(port)
+            # If already running, show a soft arrival ping
+            if _is_port_open(port):
+                _post(
+                    port,
+                    "/state",
+                    {
+                        "session_id": session_id,
+                        "state": "idle",
+                        "title": title,
+                        "message": "哈基米已连线 Antigravity～",
+                        "source": "antigravity",
+                        "ttl": 3.5,
+                    },
+                )
+
+        elif event == "PreInvocation":
+            inv_num = int(payload.get("invocationNum") or 0)
+            prompt = _short(payload.get("lastUserInput") or "", 28)
+            msg = f"思考：{prompt}" if (inv_num == 0 and prompt) else "正在思考下一步…"
+            _post(
+                port,
+                "/state",
+                {
+                    "session_id": session_id,
+                    "state": "thinking",
+                    "title": title,
+                    "message": msg,
+                    "source": "antigravity",
+                    "show_bubble": inv_num == 0,
+                },
+            )
+
+        elif event == "PreToolUse":
+            tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+            tool_name = str(tool_call.get("name") or "")
+            tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else None
+            if tool_name == "ask_question":
+                _post(
+                    port,
+                    "/state",
+                    {
+                        "session_id": session_id,
+                        "state": "waiting",
+                        "title": title,
+                        "message": "有选项等你确认哦～",
+                        "source": "antigravity",
+                    },
+                )
+            elif tool_name not in ("update_focus", "update_steps"):
+                _post(
+                    port,
+                    "/state",
+                    {
+                        "session_id": session_id,
+                        "state": "working",
+                        "title": title,
+                        "message": _friendly_tool_label(tool_name, tool_args),
+                        "source": "antigravity",
+                    },
+                )
+
+        elif event == "PostToolUse":
+            err = payload.get("error")
+            if err:
+                tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+                tool_name = str(tool_call.get("name") or "工具")
+                _post(
+                    port,
+                    "/state",
+                    {
+                        "session_id": session_id,
+                        "state": "error",
+                        "title": title,
+                        "message": f"{tool_name} 报错：{_short(err, 26)}",
+                        "source": "antigravity",
+                        "ttl": 9.0,
+                    },
+                )
+
+        elif event == "Stop":
+            reason = str(payload.get("terminationReason") or "")
+            if reason == "ERROR":
+                err = _short(payload.get("error") or "执行中断", 30)
+                _post(
+                    port,
+                    "/state",
+                    {
+                        "session_id": session_id,
+                        "state": "error",
+                        "title": title,
+                        "message": f"出错啦：{err}",
+                        "source": "antigravity",
+                        "ttl": 10.0,
+                    },
+                )
+            elif reason == "USER_CANCELED":
+                _post(port, "/clear", {"session_id": session_id})
+            else:
+                _post(
+                    port,
+                    "/state",
+                    {
+                        "session_id": session_id,
+                        "state": "completed",
+                        "title": title,
+                        "message": "本轮任务完成啦！",
+                        "source": "antigravity",
+                        "ttl": 6.5,
+                    },
+                )
+    except Exception:
+        # Never fail or block Antigravity
+        pass
+
+    sys.stdout.write(json.dumps(_stdout_for_event(event), ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

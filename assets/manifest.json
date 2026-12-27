@@ -1,0 +1,66 @@
+{
+  "name": "Hajimi (哈基米)",
+  "version": 2,
+  "cellSize": 384,
+  "columns": 7,
+  "rows": 1,
+  "spritesheet": "spritesheet.png",
+  "states": {
+    "idle": {
+      "index": 0,
+      "file": "sprites/idle.png",
+      "dedicated": true,
+      "label": "待机中",
+      "accent": "#6366F1",
+      "priority": 10
+    },
+    "thinking": {
+      "index": 1,
+      "file": "sprites/idle.png",
+      "dedicated": false,
+      "label": "思考中",
+      "accent": "#8B5CF6",
+      "priority": 60
+    },
+    "working": {
+      "index": 2,
+      "file": "sprites/idle.png",
+      "dedicated": false,
+      "label": "执行中",
+      "accent": "#4285F4",
+      "priority": 70
+    },
+    "waiting": {
+      "index": 3,
+      "file": "sprites/idle.png",
+      "dedicated": false,
+      "label": "等待确认",
+      "accent": "#F59E0B",
+      "priority": 100
+    },
+    "completed": {
+      "index": 4,
+      "file": "sprites/idle.png",
+      "dedicated": false,
+      "label": "已完成",
+      "accent": "#10B981",
+      "priority": 50
+    },
+    "error": {
+      "index": 5,
+      "file": "sprites/idle.png",
+      "dedicated": false,
+      "label": "出错了",
+      "accent": "#EF4444",
+      "priority": 90
+    },
+    "sleeping": {
+      "index": 6,
+      "file": "sprites/sleeping.png",
+      "dedicated": true,
+      "label": "休眠中",
+      "accent": "#64748B",
+      "priority": 0
+    }
+  }
+}
