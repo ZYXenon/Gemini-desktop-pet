@@ -1,4 +1,4 @@
-# ✦ Hajimi — Gemini / Antigravity Desktop Pet
+# ✦ Gemi — Gemini / Antigravity Desktop Pet
 
 [![License: MIT](https://img.shields.io/badge/Code-MIT-indigo.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
@@ -6,9 +6,9 @@
 
 A lightweight, Codex-Pets-style **transparent desktop companion** built with **Python + PySide6**, featuring **7 custom seamless-loop animated states** (powered by transparent WebP loops), **native Antigravity & Gemini CLI lifecycle hooks**, multi-session priority scheduling, and a local HTTP API — **zero `GEMINI_API_KEY` required**.
 
-> **仿 Codex Pets 风格的桌面状态联动宠物（哈基米版）**：原生透明无边框置顶 + 7 套真·逐帧无缝循环动画 + **打开 Antigravity 自动唤醒并实时联动动作** + 支持 Gemini CLI Hooks 与任意本地脚本 HTTP 调用，无需 `GEMINI_API_KEY`。
+> **仿 Codex Pets 风格的桌面状态联动宠物（Gemi）**：原生透明无边框置顶 + 7 套真·逐帧无缝循环动画 + **打开 Antigravity 自动唤醒并实时联动动作** + 支持 Gemini CLI Hooks 与任意本地脚本 HTTP 调用，无需 `GEMINI_API_KEY`。
 
-![Hajimi 7 Animated States](docs/preview.png)
+![Gemi 7 Animated States](docs/preview.png)
 
 *(Left to right: `idle` · `thinking` · `working` · `waiting` · `completed` · `error` · `sleeping`)*
 
@@ -24,7 +24,7 @@ A lightweight, Codex-Pets-style **transparent desktop companion** built with **P
   - `completed` 已完成：双手张开原地高高跳起、`> <` 开心笑眼 + 长发飘扬
   - `error` 出错了：吓一跳缩肩、猫耳压平、双手捂脸惊呼炸毛
   - `sleeping` 休眠中：星星睡帽被窝深呼吸起伏，闲置 2 分钟自动入睡
-- **Native Antigravity Hooks + auto-launch**: Opening Antigravity automatically wakes Hajimi up (detached, single-instance guarded) and syncs her animation live with `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, and `Stop`!
+- **Native Antigravity Hooks + auto-launch**: Opening Antigravity automatically wakes Gemi up (detached, single-instance guarded) and syncs her animation live with `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, and `Stop`!
 - **Gemini CLI Hooks supported**: Also ships with a hook bridge for `gemini` CLI (`~/.gemini/settings.json`).
 - **Multi-task priority resolver** (like Codex Pets): `waiting > error > working > thinking > completed > idle > sleeping`, with task count pill when 2+ sessions run concurrently.
 - **Zero-clutter interactions**: Drag anywhere (remembers position), click to pat or dismiss alerts, double-click for the compact status/preview panel, right-click or tray icon to resize (`75%–150%`), toggle always-on-top, lock position, or mute bubbles.
@@ -60,7 +60,7 @@ python scripts/install_antigravity_hooks.py install
 ```
 
 Once installed:
-- Starting a new Antigravity session **auto-launches Hajimi** in the bottom-right corner if she isn't already running (with a single-instance guard & cooldown lockfile).
+- Starting a new Antigravity session **auto-launches Gemi** in the bottom-right corner if she isn't already running (with a single-instance guard & cooldown lockfile).
 - Every model call, tool run, `ask_question` prompt, error, and turn completion drives her animation live.
 - If the pet is closed, hooks time out silently in `0.25s` and never block Antigravity.
 
@@ -139,7 +139,7 @@ gemini-pet/
 ├── scripts/
 │   ├── build_video_sprites.py
 │   ├── build_sprites.py
-│   ├── build_hajimi_sprites.py
+│   ├── build_gemi_sprites.py
 │   ├── install_antigravity_hooks.py
 │   ├── install_gemini_hooks.py
 │   └── demo_states.py

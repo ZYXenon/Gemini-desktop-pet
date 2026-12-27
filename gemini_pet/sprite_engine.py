@@ -549,7 +549,7 @@ class SpriteEngine:
         state: str,
         scale: float,
     ) -> None:
-        """Draw crisp pure-vector anime badges for states sharing the base Hajimi sprite."""
+        """Draw crisp pure-vector anime badges for states sharing the base Gemi sprite."""
         t = self._time
         if state in ("waiting", "error"):
             is_err = state == "error"

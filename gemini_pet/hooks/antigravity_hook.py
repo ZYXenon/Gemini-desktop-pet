@@ -1,4 +1,4 @@
-"""Antigravity lifecycle hook bridge for Gemini Desktop Pet (Hajimi).
+"""Antigravity lifecycle hook bridge for Gemini Desktop Pet (Gemi).
 
 - Strictly obeys Antigravity's protojson stdout contract (camelCase input,
   exact per-event JSON output).
@@ -52,7 +52,7 @@ def _find_pythonw() -> str:
 
 
 def _autostart_pet_if_needed(port: int) -> bool:
-    """Launch Hajimi detached when Antigravity starts a session and pet isn't running."""
+    """Launch Gemi detached when Antigravity starts a session and pet isn't running."""
     if _is_port_open(port):
         return False
 
@@ -191,7 +191,7 @@ def main() -> int:
                         "session_id": session_id,
                         "state": "idle",
                         "title": title,
-                        "message": "哈基米已连线 Antigravity～",
+                        "message": "Gemi 已连线 Antigravity～",
                         "source": "antigravity",
                         "ttl": 3.5,
                     },

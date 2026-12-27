@@ -1,4 +1,4 @@
-"""Build transparent high-res Hajimi (哈基米) sprites from raw assets.
+"""Build transparent high-res Gemi sprites from raw assets.
 
 Supports:
 - Chroma-green (#00FF00) sprites (generated via image-generator)
@@ -36,7 +36,8 @@ from scripts.build_sprites import (  # noqa: E402
     _remove_chroma_green,
 )
 
-HAJIMI_RAW_DIR = PROJECT_ROOT / "assets" / "raw_hajimi"
+GEMI_RAW_DIR = PROJECT_ROOT / "assets" / "raw_gemi"
+LEGACY_RAW_DIR = PROJECT_ROOT / "assets" / "raw_hajimi"
 
 
 def _remove_flat_sticker_bg(img: Image.Image, tol: float = 48.0, strip_white_border: bool = True) -> Image.Image:
@@ -110,7 +111,8 @@ def _is_green_screen(img: Image.Image) -> bool:
 
 def build() -> int:
     SPRITES_DIR.mkdir(parents=True, exist_ok=True)
-    HAJIMI_RAW_DIR.mkdir(parents=True, exist_ok=True)
+    raw_dir = GEMI_RAW_DIR if GEMI_RAW_DIR.exists() else LEGACY_RAW_DIR
+    raw_dir.mkdir(parents=True, exist_ok=True)
 
     # Clear old sprite PNGs cleanly
     for old in SPRITES_DIR.glob("*.png"):
@@ -120,14 +122,14 @@ def build() -> int:
     for st in STATE_ORDER:
         raw_file = None
         for ext in (".png", ".jpg", ".jpeg", ".webp"):
-            cand = HAJIMI_RAW_DIR / f"{st}{ext}"
+            cand = raw_dir / f"{st}{ext}"
             if cand.exists():
                 raw_file = cand
                 break
         if raw_file is None:
             continue
 
-        print(f"[build_hajimi] Processing {st} from {raw_file.name} ...")
+        print(f"[build_gemi] Processing {st} from {raw_file.name} ...")
         img = Image.open(raw_file)
         if _is_green_screen(img):
             clean = _remove_chroma_green(img)
@@ -147,7 +149,7 @@ def build() -> int:
 
     idle_cell = processed.get("idle")
     if idle_cell is None:
-        print("[build_hajimi] ERROR: assets/raw_hajimi/idle.* is required.", file=sys.stderr)
+        print("[build_gemi] ERROR: assets/raw_gemi/idle.* is required.", file=sys.stderr)
         return 1
 
     atlas = Image.new("RGBA", (SPRITE_CELL_SIZE * len(STATE_ORDER), SPRITE_CELL_SIZE), (0, 0, 0, 0))
@@ -171,7 +173,7 @@ def build() -> int:
     MANIFEST_PATH.write_text(
         json.dumps(
             {
-                "name": "Hajimi (哈基米)",
+                "name": "Gemi",
                 "version": 2,
                 "cellSize": SPRITE_CELL_SIZE,
                 "columns": len(STATE_ORDER),
@@ -184,8 +186,8 @@ def build() -> int:
         ),
         encoding="utf-8",
     )
-    print(f"[build_hajimi] Wrote atlas: {SPRITESHEET_PATH} ({atlas.size[0]}x{atlas.size[1]})")
-    print(f"[build_hajimi] Dedicated poses: {', '.join(processed.keys())}")
+    print(f"[build_gemi] Wrote atlas: {SPRITESHEET_PATH} ({atlas.size[0]}x{atlas.size[1]})")
+    print(f"[build_gemi] Dedicated poses: {', '.join(processed.keys())}")
     return 0
 
 

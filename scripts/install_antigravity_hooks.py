@@ -1,4 +1,4 @@
-"""Safely install / uninstall / inspect Antigravity global hooks for Hajimi pet.
+"""Safely install / uninstall / inspect Antigravity global hooks for Gemi pet.
 
 Target file: ~/.gemini/config/hooks.json
 Preserves all existing hooks and creates a .json.bak backup before modifying.
@@ -19,7 +19,8 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 HOOK_SCRIPT = PROJECT_ROOT / "gemini_pet" / "hooks" / "antigravity_hook.py"
 HOOKS_PATH = Path.home() / ".gemini" / "config" / "hooks.json"
-HOOK_NAME = "gemini-pet-hajimi"
+HOOK_NAME = "gemini-pet-gemi"
+LEGACY_HOOK_NAMES = ("gemini-pet-hajimi",)
 
 
 def _find_python() -> str:
@@ -57,6 +58,8 @@ def install() -> int:
             "timeout": 5,
         }
 
+    for old in LEGACY_HOOK_NAMES:
+        data.pop(old, None)
     data[HOOK_NAME] = {
         "enabled": True,
         "SessionStart": [cmd("SessionStart")],
@@ -85,10 +88,14 @@ def uninstall() -> int:
         print("[agy-hooks] No hooks.json found; nothing to remove.")
         return 0
     data = _load()
-    if HOOK_NAME in data:
-        del data[HOOK_NAME]
+    removed = []
+    for name in (HOOK_NAME, *LEGACY_HOOK_NAMES):
+        if name in data:
+            del data[name]
+            removed.append(name)
+    if removed:
         _save(data)
-        print(f"[agy-hooks] Removed '{HOOK_NAME}' from: {HOOKS_PATH}")
+        print(f"[agy-hooks] Removed {', '.join(removed)} from: {HOOKS_PATH}")
     else:
         print(f"[agy-hooks] '{HOOK_NAME}' not present.")
     return 0
