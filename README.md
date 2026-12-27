@@ -93,6 +93,10 @@ If `agy` CLI is installed, Gemi silently polls the officially documented `agy us
   - `5h ≤ 20%` low warning · `5h ≤ 5%` critical warning · `≤ 15 min` before reset · reset completed / other account ready.
 - **HTTP endpoint**: `GET http://127.0.0.1:47621/quota`
 
+<p align="center">
+  <img src="docs/quota-panel.png" width="260" alt="Gemi status panel and quota monitor" />
+</p>
+
 ---
 
 ## Local HTTP API & File Watcher
@@ -136,7 +140,9 @@ gemini-pet/
 │   ├── sprites/*_anim.webp   # 7 portable transparent animated loops (61 frames each)
 │   ├── spritesheet.png       # Static fallback atlas
 │   └── manifest.json
-├── docs/preview.png          # README showcase banner
+├── docs/
+│   ├── preview.png           # README showcase banner
+│   └── quota-panel.png       # Status panel & quota monitor screenshot
 ├── gemini_pet/
 │   ├── config.py             # States, priorities, theme colors & paths
 │   ├── quota.py              # Official `agy usage --json` monitor & alerts
