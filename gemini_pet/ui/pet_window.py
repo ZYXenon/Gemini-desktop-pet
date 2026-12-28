@@ -279,18 +279,29 @@ class ControlPopover(QWidget):
 
     def update_status(self, resolved: ResolvedState) -> None:
         meta = STATES.get(resolved.state, STATES["idle"])
-        self._status_lbl.setText(f"当前状态：<b style='color:{meta.accent_hex}'>{meta.label}</b>")
+        count = len(resolved.active_tasks)
+        count_html = f" · <span style='color:#E2E8F0'>{count} 个活跃任务</span>" if count > 0 else ""
+        self._status_lbl.setText(f"当前状态：<b style='color:{meta.accent_hex}'>{meta.label}</b>{count_html}")
         if resolved.active_tasks:
             lines = []
-            for t in resolved.active_tasks[:4]:
+            for t in resolved.active_tasks[:5]:
                 t_meta = STATES.get(t.state, STATES["idle"])
                 label = f"[{t_meta.short_label}]"
-                title = f" {t.title}:" if t.title else ""
+                sid_clean = t.session_id.replace("-", "")
+                short_tag = f"#{sid_clean[-4:]}" if (sid_clean and t.session_id not in ("default", "__demo__", "quota-alert")) else ""
+                if t.title:
+                    title = f" {t.title}:" if (not short_tag or short_tag in t.title) else f" {t.title}({short_tag}):"
+                elif short_tag:
+                    title = f" {short_tag}:"
+                else:
+                    title = ""
                 msg = t.message or t_meta.default_message
                 lines.append(f"{label}{title} {msg}")
+            if count > 5:
+                lines.append(f"…还有 {count - 5} 个任务")
             self._tasks_lbl.setText("\n".join(lines))
         else:
-            self._tasks_lbl.setText("暂无活跃 Gemini 任务（等待 CLI Hook 或 HTTP 调用）")
+            self._tasks_lbl.setText("暂无活跃任务（等待 Hook 或 HTTP 调用）")
         self.adjustSize()
 
     def position_near(self, anchor_rect) -> None:
@@ -460,12 +471,17 @@ class GeminiPetWindow(QWidget):
         self._current_resolved = resolved
 
         if self.popover.isVisible():
+            old_h = self.popover.height()
             self.popover.update_status(resolved)
+            if self.popover.height() != old_h:
+                self.popover.position_near(self.frameGeometry())
+            if self.bubble.isVisible():
+                self.bubble.hide()
 
         meta = STATES.get(resolved.state, STATES["idle"])
         if resolved.bubble_token != self._last_bubble_token:
             self._last_bubble_token = resolved.bubble_token
-            if self._show_bubbles and (resolved.message or resolved.title):
+            if self._show_bubbles and not self.popover.isVisible() and (resolved.message or resolved.title):
                 duration: Optional[int] = None if meta.sticky else (6500 if resolved.state == "completed" else 5200)
                 if resolved.state in ("working", "thinking"):
                     duration = 4800
@@ -601,6 +617,7 @@ class GeminiPetWindow(QWidget):
         if self.popover.isVisible():
             self.popover.hide()
         else:
+            self.bubble.hide()
             self.popover.update_status(self._current_resolved)
             self._refresh_quota_ui()
             self.popover.position_near(self.frameGeometry())

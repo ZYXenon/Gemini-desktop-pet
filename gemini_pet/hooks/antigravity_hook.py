@@ -119,14 +119,16 @@ def _friendly_tool_label(tool_name: str, args: dict | None) -> str:
     return label
 
 
-def _project_title(payload: Dict[str, Any]) -> str:
+def _project_title(payload: Dict[str, Any], session_id: str = "") -> str:
     ws = payload.get("workspacePaths")
     if isinstance(ws, list) and ws:
         return Path(str(ws[0])).name or "Antigravity"
     cwd = payload.get("cwd")
     if cwd:
         return Path(str(cwd)).name or "Antigravity"
-    return "Antigravity"
+    # Distinguish concurrent workspace-less conversations cleanly by short ID
+    short_id = session_id.replace("-", "")[-4:] if session_id and session_id != "antigravity" else ""
+    return f"会话 #{short_id}" if short_id else "Antigravity"
 
 
 def _post(port: int, path: str, body: dict, timeout: float = 0.25) -> None:
@@ -177,7 +179,7 @@ def main() -> int:
 
     event = event_arg or str(payload.get("hookEventName") or "")
     session_id = str(payload.get("conversationId") or "antigravity")
-    title = _project_title(payload)
+    title = _project_title(payload, session_id)
 
     try:
         if event == "SessionStart":
