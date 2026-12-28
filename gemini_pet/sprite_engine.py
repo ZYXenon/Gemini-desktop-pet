@@ -6,7 +6,7 @@ import json
 import math
 import random
 from dataclasses import dataclass
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
@@ -57,6 +57,13 @@ class SpriteEngine:
         self._animations: Dict[str, List[QPixmap]] = {}
         self._anim_fps: Dict[str, float] = {}
         self._anim_clock: float = 0.0
+        self._clip_clocks: Dict[str, float] = {}
+        self._clip_last_used: Dict[str, float] = {}
+        self._prev_state: str = "idle"
+        self._prev_clock: float = 0.0
+        self._transition_age: float = 1.0
+        self._transition_duration: float = 0.30
+        self._display_accent: QColor = QColor(STATES["idle"].accent_hex)
         self._dedicated_states: set[str] = set()
         self._particles: List[Particle] = []
         self._spawn_acc = 0.0
@@ -216,14 +223,46 @@ class SpriteEngine:
             )
 
     def step(self, dt: float, state: str) -> None:
+        dt = max(0.001, min(0.05, float(dt)))
         self._time += dt
+
+        # Smoothly lerp halo accent color toward the active state's color
+        target_accent = QColor(STATES.get(state, STATES["idle"]).accent_hex)
+        c_lerp = min(1.0, dt * 7.5)
+        self._display_accent = QColor(
+            int(self._display_accent.red() + (target_accent.red() - self._display_accent.red()) * c_lerp),
+            int(self._display_accent.green() + (target_accent.green() - self._display_accent.green()) * c_lerp),
+            int(self._display_accent.blue() + (target_accent.blue() - self._display_accent.blue()) * c_lerp),
+        )
+
         if state != self._last_state:
+            # Begin smooth cross-fade from outgoing state while keeping its motion running
+            self._prev_state = self._last_state
+            self._prev_clock = self._anim_clock
+            self._clip_clocks[self._last_state] = self._anim_clock
+            self._clip_last_used[self._last_state] = self._time
+            self._transition_age = 0.0
+            # Longer gentle blend when entering/exiting sleeping burrito pose
+            self._transition_duration = 0.42 if ("sleeping" in (self._prev_state, state)) else 0.28
+
             if state == "completed":
                 self.burst_celebration()
-            self._anim_clock = 0.0
+                self._anim_clock = 0.0  # Always play celebration jump from takeoff
+            elif state == "error":
+                self._anim_clock = 0.0  # Always play startled flinch from the start
+            elif state in self._clip_clocks and (self._time - self._clip_last_used.get(state, 0.0)) < 12.0:
+                # Resume recent clip seamlessly so rapid hook flickers don't reset to frame 0
+                self._anim_clock = self._clip_clocks[state]
+            else:
+                self._anim_clock = 0.0
+
             self._last_state = state
         else:
             self._anim_clock += dt
+
+        if self._transition_age < self._transition_duration:
+            self._transition_age = min(self._transition_duration, self._transition_age + dt)
+            self._prev_clock += dt
 
         if self._pat_timer > 0.0:
             self._pat_timer = max(0.0, self._pat_timer - dt)
@@ -400,8 +439,7 @@ class SpriteEngine:
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
         ox, oy, sx, sy, rot = self._compute_transform(state, scale)
-        meta = STATES.get(state, STATES["idle"])
-        accent = QColor(meta.accent_hex)
+        accent = self._display_accent
 
         # 1. Soft ambient ground shadow (shrinks subtly as mascot hops higher)
         hop_ratio = max(0.55, min(1.12, 1.0 + oy / (65.0 * max(scale, 0.5))))
@@ -438,45 +476,60 @@ class SpriteEngine:
                 star_col.setAlpha(210 if math.sin(ang) >= 0 else 120)
                 draw_four_point_star(painter, px, py, (7.5 if math.sin(ang) >= 0 else 5.2) * scale, star_col, ang * 25)
 
-        # 4. Draw the mascot sprite (animated frame loop if present, else static PNG)
+        # 4. Draw the mascot sprite with smooth cubic cross-fade between states
+        sprite_size = 180.0 * scale
+        target = QRectF(-sprite_size / 2, -sprite_size + 12.0 * scale, sprite_size, sprite_size)
         has_dedicated_loop = state in self._animations
-        anim_key = state if has_dedicated_loop else ("idle" if "idle" in self._animations and state != "sleeping" else None)
-        is_live_loop = anim_key is not None
-        if is_live_loop and anim_key is not None:
-            frames = self._animations[anim_key]
-            fps = self._anim_fps.get(anim_key, 12.0)
-            frame_idx = int(self._anim_clock * fps) % len(frames)
-            pm = frames[frame_idx]
-            if has_dedicated_loop:
-                # Let real Kling choreography speak! Keep only gentle cursor lean and pat bounce.
-                ox = self._smooth_dx * 3.0 * scale
-                oy = 0.0
-                sx = 1.0
-                sy = 1.0
-                rot = self._smooth_dx * 1.6
-                if self._pat_timer > 0.0:
-                    p = 1.0 - (self._pat_timer / self._pat_duration)
-                    bounce = math.sin(p * math.pi * 2.0) * (1.0 - p)
-                    oy -= abs(math.sin(p * math.pi)) * 10.0 * scale
-                    sx *= 1.0 - bounce * 0.10
-                    sy *= 1.0 + bounce * 0.12
-            elif state == "idle":
+
+        if has_dedicated_loop:
+            ox = self._smooth_dx * 3.0 * scale
+            oy = 0.0
+            sx = 1.0
+            sy = 1.0
+            rot = self._smooth_dx * 1.6
+            if self._pat_timer > 0.0:
+                p = 1.0 - (self._pat_timer / self._pat_duration)
+                bounce = math.sin(p * math.pi * 2.0) * (1.0 - p)
+                oy -= abs(math.sin(p * math.pi)) * 10.0 * scale
+                sx *= 1.0 - bounce * 0.10
+                sy *= 1.0 + bounce * 0.12
+        elif state in self._animations or ("idle" in self._animations and state != "sleeping"):
+            if state == "idle":
                 ox *= 0.35
                 oy *= 0.18
                 sx = 1.0
                 sy = 1.0
                 rot *= 0.35
-        else:
-            pm = self._pixmaps.get(state) or self._pixmaps.get("idle")
 
-        sprite_size = 180.0 * scale
+        def _frame_for(st_key: str, clock_val: float) -> Optional[QPixmap]:
+            akey = st_key if st_key in self._animations else ("idle" if "idle" in self._animations and st_key != "sleeping" else None)
+            if akey is not None:
+                frames = self._animations[akey]
+                fps = self._anim_fps.get(akey, 12.0)
+                idx = int(clock_val * fps) % len(frames)
+                return frames[idx]
+            return self._pixmaps.get(st_key) or self._pixmaps.get("idle")
+
+        curr_pm = _frame_for(state, self._anim_clock)
         painter.save()
         painter.translate(center_x + ox, baseline_y + oy)
         painter.rotate(rot)
         painter.scale(sx, sy)
-        if pm is not None and not pm.isNull():
-            target = QRectF(-sprite_size / 2, -sprite_size + 12.0 * scale, sprite_size, sprite_size)
-            painter.drawPixmap(target, pm, QRectF(pm.rect()))
+
+        if self._transition_age < self._transition_duration and self._prev_state != state:
+            t_norm = max(0.0, min(1.0, self._transition_age / max(self._transition_duration, 1e-4)))
+            # Smoothstep ease-in-out curve for natural blend
+            blend = t_norm * t_norm * (3.0 - 2.0 * t_norm)
+            prev_pm = _frame_for(self._prev_state, self._prev_clock)
+            if prev_pm is not None and not prev_pm.isNull():
+                painter.setOpacity(1.0 - blend)
+                painter.drawPixmap(target, prev_pm, QRectF(prev_pm.rect()))
+            if curr_pm is not None and not curr_pm.isNull():
+                painter.setOpacity(blend)
+                painter.drawPixmap(target, curr_pm, QRectF(curr_pm.rect()))
+            painter.setOpacity(1.0)
+        elif curr_pm is not None and not curr_pm.isNull():
+            painter.drawPixmap(target, curr_pm, QRectF(curr_pm.rect()))
         else:
             # Clean procedural fallback if sprites haven't been built yet
             grad = QLinearGradient(-35 * scale, -110 * scale, 35 * scale, -10 * scale)

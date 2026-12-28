@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import ctypes
-import os
 import json
+import os
+import time
 from typing import Optional
 
 from PySide6.QtCore import QPoint, QRectF, Qt, QTimer, Signal
@@ -529,6 +530,9 @@ class GeminiPetWindow(QWidget):
         self._hovered = False
         self._last_bubble_token = -1
         self._current_resolved = self.store.resolve()
+        self._visual_state = self._current_resolved.state
+        self._visual_state_since = time.perf_counter()
+        self._last_frame_at = time.perf_counter()
 
         self.engine = SpriteEngine()
         self.bubble = SpeechBubble()
@@ -674,13 +678,30 @@ class GeminiPetWindow(QWidget):
         self._tray.setToolTip(f"Gemi · {meta.label}" + (f" ({len(resolved.active_tasks)} 任务)" if resolved.active_tasks else ""))
 
     def _on_frame(self) -> None:
+        now = time.perf_counter()
+        dt = max(0.001, min(0.05, now - self._last_frame_at))
+        self._last_frame_at = now
+
+        # Anti-flap hold: keep non-urgent loops (thinking/working) for at least 1.1s
+        # so rapid hook alternations don't make Gemi jitter; urgent alerts switch immediately.
+        target_state = self._current_resolved.state
+        is_urgent = (
+            target_state in ("waiting", "error", "completed")
+            or self._current_resolved.source == "demo"
+            or self._visual_state in ("idle", "sleeping")
+        )
+        if target_state != self._visual_state:
+            if is_urgent or (now - self._visual_state_since) >= 1.1:
+                self._visual_state = target_state
+                self._visual_state_since = now
+
         # Track global cursor offset softly for living companion feel
         cursor_pos = QCursor.pos()
         center = self.frameGeometry().center()
         dx = (cursor_pos.x() - center.x()) / 380.0
         dy = (cursor_pos.y() - center.y()) / 380.0
         self.engine.set_cursor_offset(dx, dy)
-        self.engine.step(0.016, self._current_resolved.state)
+        self.engine.step(dt, self._visual_state)
 
         if self.bubble.isVisible():
             self.bubble.reposition(self._anchor_top_center())
@@ -694,7 +715,7 @@ class GeminiPetWindow(QWidget):
             painter=painter,
             center_x=center_x,
             baseline_y=baseline_y,
-            state=self._current_resolved.state,
+            state=self._visual_state,
             scale=self._scale,
             active_task_count=len(self._current_resolved.active_tasks),
             is_hovered=self._hovered,
