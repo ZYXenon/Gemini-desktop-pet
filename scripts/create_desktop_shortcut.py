@@ -21,7 +21,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-ICON_PATH = PROJECT_ROOT / "assets" / "gemi.ico"
+ICON_PATH = PROJECT_ROOT / "assets" / "gemi_star.ico"
 
 
 def _build_icon() -> Path:
