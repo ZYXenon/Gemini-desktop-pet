@@ -16,7 +16,7 @@ A lightweight, Codex-Pets-style **transparent desktop companion** built with **P
 
 ## Features / 核心特性
 
-- **7 custom seamless-loop animations** (`idle`, `thinking`, `working`, `waiting`, `completed`, `error`, `sleeping` — 61 transparent frames each, loaded directly from portable `assets/sprites/*_anim.webp`, no raw videos committed).
+- **7 custom seamless-loop animations** (`idle`, `thinking`, `working`, `waiting`, `completed`, `error`, `sleeping` — 61 transparent frames each) + **2 physical transition clips** (`idle_to_sleeping`, `sleeping_to_idle` — 37 frames each) with return-to-neutral switching, loaded directly from portable `assets/sprites/*_anim.webp`.
 - **Native Antigravity Hooks + auto-launch**: Opening Antigravity automatically wakes Gemi up (detached, single-instance guarded) and syncs her animation live with `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, and `Stop`!
 - **Gemini CLI Hooks supported**: Also ships with a hook bridge for `gemini` CLI (`~/.gemini/settings.json`).
 - **Multi-task priority resolver** (like Codex Pets): `waiting > error > working > thinking > completed > idle > sleeping`, with task count pill when 2+ sessions run concurrently.

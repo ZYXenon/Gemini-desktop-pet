@@ -29,6 +29,9 @@ class Particle:
     vrot: float = 0.0
 
 
+TRANSITION_KEYS = ("idle_to_sleeping", "sleeping_to_idle")
+
+
 def draw_four_point_star(painter: QPainter, cx: float, cy: float, radius: float, color: QColor, rotation_deg: float = 0.0) -> None:
     """Draw a crisp Gemini-style 4-point star sparkle."""
     painter.save()
@@ -56,13 +59,24 @@ class SpriteEngine:
         self._pixmaps: Dict[str, QPixmap] = {}
         self._animations: Dict[str, List[QPixmap]] = {}
         self._anim_fps: Dict[str, float] = {}
+        self._transitions: Dict[str, List[QPixmap]] = {}
+        self._transition_fps: Dict[str, float] = {}
+
+        # Physical animation state machine (zero-ghost return-to-neutral + bridge clips!)
+        self._current_state: str = "idle"
+        self._target_state: str = "idle"
+        self._mode: str = "loop"  # "loop" | "unwind" | "bridge"
+        self._unwind_dir: float = 1.0
+        self._bridge_key: str = ""
+        self._bridge_clock: float = 0.0
         self._anim_clock: float = 0.0
-        self._clip_clocks: Dict[str, float] = {}
-        self._clip_last_used: Dict[str, float] = {}
+
+        # Subtle fallback cross-fade only used if a bridge clip is unavailable
         self._prev_state: str = "idle"
         self._prev_clock: float = 0.0
         self._transition_age: float = 1.0
-        self._transition_duration: float = 0.30
+        self._transition_duration: float = 0.22
+
         self._display_accent: QColor = QColor(STATES["idle"].accent_hex)
         self._dedicated_states: set[str] = set()
         self._particles: List[Particle] = []
@@ -142,6 +156,31 @@ class SpriteEngine:
                         if not crop.isNull():
                             self._pixmaps[state] = crop
 
+        # 4. Load one-shot physical bridge clips (idle_to_sleeping / sleeping_to_idle)
+        for key in TRANSITION_KEYS:
+            loaded_frames: List[QPixmap] = []
+            loaded_fps = 12.0
+            sdir = frames_root / key
+            if sdir.is_dir():
+                files = sorted(sdir.glob("frame_*.png"))
+                for fp in files:
+                    pm = QPixmap(str(fp))
+                    if not pm.isNull():
+                        loaded_frames.append(pm)
+                meta_path = sdir / "meta.json"
+                if meta_path.exists():
+                    try:
+                        loaded_fps = float(json.loads(meta_path.read_text(encoding="utf-8")).get("fps", 12.0) or 12.0)
+                    except Exception:
+                        loaded_fps = 12.0
+            if not loaded_frames:
+                webp_path = SPRITES_DIR / f"{key}_anim.webp"
+                if webp_path.exists():
+                    loaded_frames, loaded_fps = self._load_webp_frames(webp_path)
+            if loaded_frames:
+                self._transitions[key] = loaded_frames
+                self._transition_fps[key] = max(4.0, min(60.0, loaded_fps))
+
     @staticmethod
     def _load_webp_frames(path) -> tuple[List[QPixmap], float]:
         frames: List[QPixmap] = []
@@ -171,6 +210,8 @@ class SpriteEngine:
         self._pixmaps.clear()
         self._animations.clear()
         self._anim_fps.clear()
+        self._transitions.clear()
+        self._transition_fps.clear()
         self._dedicated_states.clear()
         self._load_sprites()
 
@@ -222,43 +263,158 @@ class SpriteEngine:
                 )
             )
 
+    def _clip_duration(self, st_key: str) -> float:
+        frames = self._animations.get(st_key)
+        if not frames:
+            return 0.0
+        fps = self._anim_fps.get(st_key, 12.0)
+        return len(frames) / max(fps, 1.0)
+
+    def _begin_switch(self, target: str) -> None:
+        """Route from self._current_state to target through real neutral/bridge frames."""
+        curr = self._current_state
+        if curr == target:
+            self._mode = "loop"
+            return
+
+        # 1. Entering sleeping from any standing state
+        if target == "sleeping" and curr != "sleeping":
+            dur = self._clip_duration(curr)
+            if curr == "idle" or dur <= 0.0:
+                if "idle_to_sleeping" in self._transitions:
+                    self._mode = "bridge"
+                    self._bridge_key = "idle_to_sleeping"
+                    self._bridge_clock = 0.0
+                else:
+                    self._start_fallback_fade(curr, target)
+            else:
+                # Unwind standing pose briskly back to idle.jpg before playing sleep bridge
+                pos = self._anim_clock % dur
+                self._mode = "unwind"
+                self._unwind_dir = -1.0 if pos < dur * 0.5 else 1.0
+            return
+
+        # 2. Waking up from sleeping into any standing state
+        if curr == "sleeping" and target != "sleeping":
+            if "sleeping_to_idle" in self._transitions:
+                self._mode = "bridge"
+                self._bridge_key = "sleeping_to_idle"
+                self._bridge_clock = 0.0
+            else:
+                self._start_fallback_fade(curr, target)
+            return
+
+        # 3. Switching between two standing states (all share neutral idle.jpg endpoints!)
+        dur = self._clip_duration(curr)
+        if dur <= 0.0 or curr == "idle":
+            # Start immediately at frame 0 (neutral idle.jpg -> seamless!)
+            self._current_state = target
+            self._anim_clock = 0.0
+            self._mode = "loop"
+            if target == "completed":
+                self.burst_celebration()
+        else:
+            pos = self._anim_clock % dur
+            # Already right at neutral endpoint? Enter next clip instantly with zero hitch!
+            if pos < 0.22 or (dur - pos) < 0.22:
+                self._current_state = target
+                self._anim_clock = 0.0
+                self._mode = "loop"
+                if target == "completed":
+                    self.burst_celebration()
+            else:
+                # Unwind cleanly back to neutral idle.jpg along the shortest path
+                self._mode = "unwind"
+                self._unwind_dir = -1.0 if pos < dur * 0.5 else 1.0
+
+    def _start_fallback_fade(self, prev_st: str, next_st: str) -> None:
+        self._prev_state = prev_st
+        self._prev_clock = self._anim_clock
+        self._current_state = next_st
+        self._anim_clock = 0.0
+        self._transition_age = 0.0
+        self._transition_duration = 0.22
+        self._mode = "loop"
+
     def step(self, dt: float, state: str) -> None:
         dt = max(0.001, min(0.05, float(dt)))
         self._time += dt
 
-        # Smoothly lerp halo accent color toward the active state's color
+        # Smoothly lerp halo accent color toward desired state
         target_accent = QColor(STATES.get(state, STATES["idle"]).accent_hex)
-        c_lerp = min(1.0, dt * 7.5)
+        c_lerp = min(1.0, dt * 7.0)
         self._display_accent = QColor(
             int(self._display_accent.red() + (target_accent.red() - self._display_accent.red()) * c_lerp),
             int(self._display_accent.green() + (target_accent.green() - self._display_accent.green()) * c_lerp),
             int(self._display_accent.blue() + (target_accent.blue() - self._display_accent.blue()) * c_lerp),
         )
 
-        if state != self._last_state:
-            # Begin smooth cross-fade from outgoing state while keeping its motion running
-            self._prev_state = self._last_state
-            self._prev_clock = self._anim_clock
-            self._clip_clocks[self._last_state] = self._anim_clock
-            self._clip_last_used[self._last_state] = self._time
-            self._transition_age = 0.0
-            # Longer gentle blend when entering/exiting sleeping burrito pose
-            self._transition_duration = 0.42 if ("sleeping" in (self._prev_state, state)) else 0.28
+        # Register new desired state
+        if state != self._target_state:
+            self._target_state = state
+            if self._mode == "loop":
+                self._begin_switch(state)
+            elif self._mode == "unwind" and state == self._current_state:
+                # User/hook swung right back before unwind finished -> just resume smoothly!
+                self._mode = "loop"
+        elif self._mode == "loop" and self._current_state != self._target_state:
+            self._begin_switch(self._target_state)
 
-            if state == "completed":
-                self.burst_celebration()
-                self._anim_clock = 0.0  # Always play celebration jump from takeoff
-            elif state == "error":
-                self._anim_clock = 0.0  # Always play startled flinch from the start
-            elif state in self._clip_clocks and (self._time - self._clip_last_used.get(state, 0.0)) < 12.0:
-                # Resume recent clip seamlessly so rapid hook flickers don't reset to frame 0
-                self._anim_clock = self._clip_clocks[state]
+        # Advance physical state machine
+        if self._mode == "bridge":
+            bframes = self._transitions.get(self._bridge_key, [])
+            bfps = self._transition_fps.get(self._bridge_key, 12.0)
+            bdur = len(bframes) / max(bfps, 1.0) if bframes else 0.0
+            self._bridge_clock += dt
+            if not bframes or self._bridge_clock >= bdur:
+                # Bridge complete -> enter resting pose or continue directly into target clip!
+                if self._bridge_key == "idle_to_sleeping":
+                    self._current_state = "sleeping"
+                    self._anim_clock = 0.0
+                    self._mode = "loop"
+                    if self._target_state != "sleeping":
+                        self._begin_switch(self._target_state)
+                else:
+                    # sleeping_to_idle ended cleanly on neutral idle.jpg!
+                    self._current_state = self._target_state if self._target_state != "sleeping" else "idle"
+                    self._anim_clock = 0.0
+                    self._mode = "loop"
+                    if self._current_state == "completed":
+                        self.burst_celebration()
+                    if self._target_state == "sleeping":
+                        self._begin_switch("sleeping")
+
+        elif self._mode == "unwind":
+            dur = self._clip_duration(self._current_state)
+            if dur <= 0.0:
+                self._mode = "loop"
+                self._begin_switch(self._target_state)
             else:
-                self._anim_clock = 0.0
+                # Snappy 2.8x return-to-neutral speed (feels responsive yet physically continuous!)
+                unwind_speed = 2.8
+                pos = self._anim_clock % dur
+                pos += self._unwind_dir * dt * unwind_speed
+                if (self._unwind_dir < 0 and pos <= 0.0) or (self._unwind_dir > 0 and pos >= dur):
+                    # Reached neutral idle.jpg! Seamlessly launch bridge or next state!
+                    self._anim_clock = 0.0
+                    if self._target_state == "sleeping" and "idle_to_sleeping" in self._transitions:
+                        self._mode = "bridge"
+                        self._bridge_key = "idle_to_sleeping"
+                        self._bridge_clock = 0.0
+                    elif self._target_state == "sleeping":
+                        self._start_fallback_fade(self._current_state, "sleeping")
+                    else:
+                        self._current_state = self._target_state
+                        self._mode = "loop"
+                        if self._current_state == "completed":
+                            self.burst_celebration()
+                else:
+                    self._anim_clock = pos
 
-            self._last_state = state
         else:
             self._anim_clock += dt
+
+        self._last_state = self._current_state
 
         if self._transition_age < self._transition_duration:
             self._transition_age = min(self._transition_duration, self._transition_age + dt)
@@ -476,10 +632,11 @@ class SpriteEngine:
                 star_col.setAlpha(210 if math.sin(ang) >= 0 else 120)
                 draw_four_point_star(painter, px, py, (7.5 if math.sin(ang) >= 0 else 5.2) * scale, star_col, ang * 25)
 
-        # 4. Draw the mascot sprite with smooth cubic cross-fade between states
+        # 4. Draw the mascot sprite (real bridge clip / unwind-to-neutral / crisp loop!)
+        render_state = self._current_state
         sprite_size = 180.0 * scale
         target = QRectF(-sprite_size / 2, -sprite_size + 12.0 * scale, sprite_size, sprite_size)
-        has_dedicated_loop = state in self._animations
+        has_dedicated_loop = (render_state in self._animations) or (self._mode == "bridge")
 
         if has_dedicated_loop:
             ox = self._smooth_dx * 3.0 * scale
@@ -493,8 +650,8 @@ class SpriteEngine:
                 oy -= abs(math.sin(p * math.pi)) * 10.0 * scale
                 sx *= 1.0 - bounce * 0.10
                 sy *= 1.0 + bounce * 0.12
-        elif state in self._animations or ("idle" in self._animations and state != "sleeping"):
-            if state == "idle":
+        elif render_state in self._animations or ("idle" in self._animations and render_state != "sleeping"):
+            if render_state == "idle":
                 ox *= 0.35
                 oy *= 0.18
                 sx = 1.0
@@ -506,21 +663,27 @@ class SpriteEngine:
             if akey is not None:
                 frames = self._animations[akey]
                 fps = self._anim_fps.get(akey, 12.0)
-                idx = int(clock_val * fps) % len(frames)
+                idx = int(max(0.0, clock_val) * fps) % len(frames)
                 return frames[idx]
             return self._pixmaps.get(st_key) or self._pixmaps.get("idle")
 
-        curr_pm = _frame_for(state, self._anim_clock)
         painter.save()
         painter.translate(center_x + ox, baseline_y + oy)
         painter.rotate(rot)
         painter.scale(sx, sy)
 
-        if self._transition_age < self._transition_duration and self._prev_state != state:
+        if self._mode == "bridge" and self._bridge_key in self._transitions:
+            bframes = self._transitions[self._bridge_key]
+            bfps = self._transition_fps.get(self._bridge_key, 12.0)
+            bidx = min(len(bframes) - 1, int(max(0.0, self._bridge_clock) * bfps))
+            bpm = bframes[bidx]
+            if bpm is not None and not bpm.isNull():
+                painter.drawPixmap(target, bpm, QRectF(bpm.rect()))
+        elif self._transition_age < self._transition_duration and self._prev_state != render_state:
             t_norm = max(0.0, min(1.0, self._transition_age / max(self._transition_duration, 1e-4)))
-            # Smoothstep ease-in-out curve for natural blend
             blend = t_norm * t_norm * (3.0 - 2.0 * t_norm)
             prev_pm = _frame_for(self._prev_state, self._prev_clock)
+            curr_pm = _frame_for(render_state, self._anim_clock)
             if prev_pm is not None and not prev_pm.isNull():
                 painter.setOpacity(1.0 - blend)
                 painter.drawPixmap(target, prev_pm, QRectF(prev_pm.rect()))
@@ -528,17 +691,19 @@ class SpriteEngine:
                 painter.setOpacity(blend)
                 painter.drawPixmap(target, curr_pm, QRectF(curr_pm.rect()))
             painter.setOpacity(1.0)
-        elif curr_pm is not None and not curr_pm.isNull():
-            painter.drawPixmap(target, curr_pm, QRectF(curr_pm.rect()))
         else:
-            # Clean procedural fallback if sprites haven't been built yet
-            grad = QLinearGradient(-35 * scale, -110 * scale, 35 * scale, -10 * scale)
-            grad.setColorAt(0.0, QColor("#E0E7FF"))
-            grad.setColorAt(1.0, QColor("#FFFFFF"))
-            painter.setBrush(grad)
-            painter.setPen(QPen(QColor("#312E81"), 3.0 * scale))
-            painter.drawEllipse(QRectF(-44 * scale, -108 * scale, 88 * scale, 96 * scale))
-            draw_four_point_star(painter, 0, -86 * scale, 12 * scale, QColor("#8B5CF6"))
+            curr_pm = _frame_for(render_state, self._anim_clock)
+            if curr_pm is not None and not curr_pm.isNull():
+                painter.drawPixmap(target, curr_pm, QRectF(curr_pm.rect()))
+            else:
+                # Clean procedural fallback if sprites haven't been built yet
+                grad = QLinearGradient(-35 * scale, -110 * scale, 35 * scale, -10 * scale)
+                grad.setColorAt(0.0, QColor("#E0E7FF"))
+                grad.setColorAt(1.0, QColor("#FFFFFF"))
+                painter.setBrush(grad)
+                painter.setPen(QPen(QColor("#312E81"), 3.0 * scale))
+                painter.drawEllipse(QRectF(-44 * scale, -108 * scale, 88 * scale, 96 * scale))
+                draw_four_point_star(painter, 0, -86 * scale, 12 * scale, QColor("#8B5CF6"))
         painter.restore()
 
         # 5. Floating vector particles (scaled relative to pet center)
