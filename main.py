@@ -13,6 +13,7 @@ os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
+from gemini_pet.approvals import ApprovalStore  # noqa: E402
 from gemini_pet.config import DEFAULT_HOST, DEFAULT_PORT  # noqa: E402
 from gemini_pet.quota import QuotaMonitor  # noqa: E402
 from gemini_pet.server import PetControlServer  # noqa: E402
@@ -52,7 +53,14 @@ def main() -> int:
 
     store = PetStateStore(sleep_timeout=sleep_timeout)
     quota_monitor = QuotaMonitor(enabled_alerts=bool(cfg.get("quota_alerts", True)))
-    window = GeminiPetWindow(store=store, user_config=cfg, port=port, quota_monitor=quota_monitor)
+    approval_store = ApprovalStore(enabled=bool(cfg.get("quick_approval", True)))
+    window = GeminiPetWindow(
+        store=store,
+        user_config=cfg,
+        port=port,
+        quota_monitor=quota_monitor,
+        approval_store=approval_store,
+    )
 
     quota_monitor._on_update = window.quota_updated_signal.emit
     quota_monitor._on_alert = window.quota_alert_signal.emit
@@ -64,6 +72,8 @@ def main() -> int:
         port=port,
         on_state_change=window.state_changed_signal.emit,
         quota_monitor=quota_monitor,
+        approval_store=approval_store,
+        on_approval_change=window.approval_changed_signal.emit,
     )
     server.start()
     if not server.started_ok and server.bind_error:

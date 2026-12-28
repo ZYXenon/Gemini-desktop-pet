@@ -16,7 +16,9 @@ from gemini_pet.state import PetStateStore
 class _PetRequestHandler(BaseHTTPRequestHandler):
     store: PetStateStore
     quota_monitor = None
+    approval_store = None
     on_state_change: Optional[Callable[[], None]] = None
+    on_approval_change: Optional[Callable[[], None]] = None
 
     def log_message(self, format: str, *args) -> None:  # noqa: A002
         # Silence console spam in background desktop mode
@@ -92,6 +94,33 @@ class _PetRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, **self.quota_monitor.get_view()})
             return
 
+        if path.startswith("/approval/"):
+            aid = path.split("/approval/", 1)[1].strip("/")
+            if self.approval_store is None:
+                self._send_json(200, {"ok": True, "status": "allow"})
+                return
+            item = self.approval_store.get_approval(aid)
+            if item is None:
+                self._send_json(404, {"ok": False, "error": "not_found"})
+                return
+            self._send_json(200, {"ok": True, **item.to_dict()})
+            return
+
+        if path == "/approvals":
+            if self.approval_store is None:
+                self._send_json(200, {"ok": True, "enabled": False, "approvals": [], "questions": []})
+                return
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "enabled": self.approval_store.is_enabled(),
+                    "approvals": [a.to_dict() for a in self.approval_store.get_sticky_approvals()],
+                    "questions": [q.to_dict() for q in self.approval_store.get_questions()],
+                },
+            )
+            return
+
         self._send_json(404, {"ok": False, "error": "not_found"})
 
     def do_POST(self) -> None:  # noqa: N802
@@ -138,10 +167,16 @@ class _PetRequestHandler(BaseHTTPRequestHandler):
             session_id = data.get("session_id") or data.get("task_id")
             if session_id:
                 resolved = self.store.clear_session(str(session_id))
+                if self.approval_store is not None:
+                    self.approval_store.clear_session(str(session_id))
             else:
                 resolved = self.store.clear_all()
+                if self.approval_store is not None:
+                    self.approval_store.clear_all_resolved()
             if self.on_state_change:
                 self.on_state_change()
+            if self.on_approval_change:
+                self.on_approval_change()
             self._send_json(200, {"ok": True, "state": resolved.state})
             return
 
@@ -167,6 +202,91 @@ class _PetRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "active_label": new_lbl})
             return
 
+        if path == "/approval":
+            if self.approval_store is None or not self.approval_store.is_enabled():
+                self._send_json(200, {"ok": True, "mode": "disabled"})
+                return
+            item = self.approval_store.create_approval(
+                session_id=str(data.get("session_id") or "antigravity"),
+                title=str(data.get("title") or "Antigravity"),
+                command=str(data.get("command") or ""),
+                summary=str(data.get("summary") or ""),
+                tool_call_id=str(data.get("tool_call_id") or ""),
+                timeout_seconds=float(data.get("timeout", 60.0) or 60.0),
+            )
+            self.store.update(
+                state="waiting",
+                title=item.title,
+                message="有命令等你审批",
+                session_id=item.session_id,
+                source="antigravity",
+                show_bubble=False,
+            )
+            if self.on_state_change:
+                self.on_state_change()
+            if self.on_approval_change:
+                self.on_approval_change()
+            self._send_json(200, {"ok": True, "mode": "wait", **item.to_dict()})
+            return
+
+        if path.startswith("/approval/") and path.endswith("/handoff"):
+            aid = path[len("/approval/"):-len("/handoff")].strip("/")
+            if self.approval_store is not None:
+                item = self.approval_store.mark_handed_off(aid)
+                if item is not None:
+                    self.store.update(
+                        state="waiting",
+                        title=item.title,
+                        message="有命令待审批（已转交窗口）",
+                        session_id=item.session_id,
+                        source="antigravity",
+                        show_bubble=False,
+                    )
+                    if self.on_state_change:
+                        self.on_state_change()
+                    if self.on_approval_change:
+                        self.on_approval_change()
+            self._send_json(200, {"ok": True})
+            return
+
+        if path == "/question":
+            if self.approval_store is not None:
+                sid = str(data.get("session_id") or "antigravity")
+                title = str(data.get("title") or "Antigravity")
+                question = str(data.get("question") or "")
+                self.approval_store.set_question(
+                    session_id=sid,
+                    title=title,
+                    question=question,
+                    tool_call_id=str(data.get("tool_call_id") or ""),
+                )
+                self.store.update(
+                    state="waiting",
+                    title=title,
+                    message=question or "有选择等你确认哦～",
+                    session_id=sid,
+                    source="antigravity",
+                    show_bubble=True,
+                )
+                if self.on_state_change:
+                    self.on_state_change()
+                if self.on_approval_change:
+                    self.on_approval_change()
+            self._send_json(200, {"ok": True})
+            return
+
+        if path == "/tool_done":
+            if self.approval_store is not None:
+                self.approval_store.clear_for_tool_done(
+                    session_id=str(data.get("session_id") or "antigravity"),
+                    tool_name=str(data.get("tool_name") or ""),
+                    tool_call_id=str(data.get("tool_call_id") or ""),
+                )
+                if self.on_approval_change:
+                    self.on_approval_change()
+            self._send_json(200, {"ok": True})
+            return
+
         # Extension point for future Gemini API chat integration:
         # POST /chat can be added here later without restructuring the app.
         if path == "/quota":
@@ -174,6 +294,33 @@ class _PetRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": False, "error": "quota_monitor_disabled"})
                 return
             self._send_json(200, {"ok": True, **self.quota_monitor.get_view()})
+            return
+
+        if path.startswith("/approval/"):
+            aid = path.split("/approval/", 1)[1].strip("/")
+            if self.approval_store is None:
+                self._send_json(200, {"ok": True, "status": "allow"})
+                return
+            item = self.approval_store.get_approval(aid)
+            if item is None:
+                self._send_json(404, {"ok": False, "error": "not_found"})
+                return
+            self._send_json(200, {"ok": True, **item.to_dict()})
+            return
+
+        if path == "/approvals":
+            if self.approval_store is None:
+                self._send_json(200, {"ok": True, "enabled": False, "approvals": [], "questions": []})
+                return
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "enabled": self.approval_store.is_enabled(),
+                    "approvals": [a.to_dict() for a in self.approval_store.get_sticky_approvals()],
+                    "questions": [q.to_dict() for q in self.approval_store.get_questions()],
+                },
+            )
             return
 
         self._send_json(404, {"ok": False, "error": "not_found"})
@@ -194,6 +341,33 @@ class _PetRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, **self.quota_monitor.get_view()})
             return
 
+        if path.startswith("/approval/"):
+            aid = path.split("/approval/", 1)[1].strip("/")
+            if self.approval_store is None:
+                self._send_json(200, {"ok": True, "status": "allow"})
+                return
+            item = self.approval_store.get_approval(aid)
+            if item is None:
+                self._send_json(404, {"ok": False, "error": "not_found"})
+                return
+            self._send_json(200, {"ok": True, **item.to_dict()})
+            return
+
+        if path == "/approvals":
+            if self.approval_store is None:
+                self._send_json(200, {"ok": True, "enabled": False, "approvals": [], "questions": []})
+                return
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "enabled": self.approval_store.is_enabled(),
+                    "approvals": [a.to_dict() for a in self.approval_store.get_sticky_approvals()],
+                    "questions": [q.to_dict() for q in self.approval_store.get_questions()],
+                },
+            )
+            return
+
         self._send_json(404, {"ok": False, "error": "not_found"})
 
 
@@ -207,12 +381,16 @@ class PetControlServer:
         port: int = DEFAULT_PORT,
         on_state_change: Optional[Callable[[], None]] = None,
         quota_monitor=None,
+        approval_store=None,
+        on_approval_change: Optional[Callable[[], None]] = None,
     ) -> None:
         self.store = store
         self.host = host
         self.port = port
         self.on_state_change = on_state_change
         self.quota_monitor = quota_monitor
+        self.approval_store = approval_store
+        self.on_approval_change = on_approval_change
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._server_thread: Optional[threading.Thread] = None
         self._watcher_thread: Optional[threading.Thread] = None
@@ -229,7 +407,9 @@ class PetControlServer:
             {
                 "store": self.store,
                 "quota_monitor": self.quota_monitor,
+                "approval_store": self.approval_store,
                 "on_state_change": self.on_state_change,
+                "on_approval_change": self.on_approval_change,
             },
         )
         try:

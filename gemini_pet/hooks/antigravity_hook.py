@@ -259,6 +259,104 @@ def _post(port: int, path: str, body: dict, timeout: float = 0.25) -> None:
         return
 
 
+def _post_json(port: int, path: str, body: dict, timeout: float = 0.5) -> dict | None:
+    url = f"http://127.0.0.1:{port}{path}"
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def _get_json(port: int, path: str, timeout: float = 0.5) -> dict | None:
+    url = f"http://127.0.0.1:{port}{path}"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def _extract_question_text(tool_args: dict | None) -> str:
+    """Return ONLY the question body (no options) from ask_question tool args."""
+    if not isinstance(tool_args, dict):
+        return "有选择等你确认哦～"
+    questions = tool_args.get("questions")
+    if isinstance(questions, list) and questions:
+        texts = []
+        for q in questions[:2]:
+            if isinstance(q, dict) and q.get("question"):
+                texts.append(_short(q["question"], 90))
+        if texts:
+            return "；".join(texts) + ("（等多题）" if len(questions) > 2 else "")
+    return "有选择等你确认哦～"
+
+
+def _request_command_approval(
+    port: int,
+    session_id: str,
+    title: str,
+    tool_call_id: str,
+    tool_args: dict | None,
+    timeout_s: float = 60.0,
+) -> dict:
+    """Submit run_command for quick approval in Gemi; hand off to Antigravity after 60s."""
+    command = ""
+    summary = ""
+    if isinstance(tool_args, dict):
+        command = str(tool_args.get("CommandLine") or "")
+        summary = str(tool_args.get("toolSummary") or "")
+
+    created = _post_json(
+        port,
+        "/approval",
+        {
+            "session_id": session_id,
+            "title": title,
+            "command": command,
+            "summary": summary,
+            "tool_call_id": tool_call_id,
+            "timeout": timeout_s,
+        },
+        timeout=0.5,
+    )
+    if not created or not created.get("ok"):
+        # Pet not running -> stay completely non-intrusive
+        return {"decision": "allow"}
+    if created.get("mode") == "disabled":
+        return {"decision": "allow"}
+
+    aid = str(created.get("id") or "")
+    if not aid:
+        return {"decision": "allow"}
+
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        time.sleep(0.25)
+        st = _get_json(port, f"/approval/{aid}", timeout=0.5)
+        if not st or not st.get("ok"):
+            # Pet closed mid-wait -> hand back safely to Antigravity native prompt
+            return {"decision": "ask"}
+        status = str(st.get("status") or "")
+        if status == "allow":
+            return {"decision": "allow"}
+        if status == "deny":
+            return {"decision": "deny", "reason": "用户在 Gemi 面板拒绝了该命令执行"}
+        if status in ("ask", "handed_off"):
+            return {"decision": "ask"}
+
+    # Timed out after 60s -> mark handed off so Gemi panel keeps showing pending approval!
+    _post(port, f"/approval/{aid}/handoff", {}, timeout=0.4)
+    return {"decision": "ask"}
+
+
 def _stdout_for_event(event: str) -> dict:
     if event == "PreToolUse":
         return {"decision": "allow"}
@@ -292,6 +390,7 @@ def main() -> int:
     event = event_arg or str(payload.get("hookEventName") or "")
     session_id = str(payload.get("conversationId") or "antigravity")
     title = _project_title(payload, session_id)
+    custom_stdout: dict | None = None
 
     try:
         if event == "SessionStart":
@@ -331,19 +430,41 @@ def main() -> int:
         elif event == "PreToolUse":
             tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
             tool_name = str(tool_call.get("name") or "")
+            tool_call_id = str(tool_call.get("id") or "")
             tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else None
             if tool_name == "ask_question":
+                q_text = _extract_question_text(tool_args)
                 _post(
                     port,
-                    "/state",
+                    "/question",
                     {
                         "session_id": session_id,
-                        "state": "waiting",
                         "title": title,
-                        "message": "有选项等你确认哦～",
-                        "source": "antigravity",
+                        "question": q_text,
+                        "tool_call_id": tool_call_id,
                     },
                 )
+            elif tool_name == "run_command":
+                custom_stdout = _request_command_approval(
+                    port=port,
+                    session_id=session_id,
+                    title=title,
+                    tool_call_id=tool_call_id,
+                    tool_args=tool_args,
+                    timeout_s=60.0,
+                )
+                if custom_stdout.get("decision") == "allow":
+                    _post(
+                        port,
+                        "/state",
+                        {
+                            "session_id": session_id,
+                            "state": "working",
+                            "title": title,
+                            "message": _friendly_tool_label(tool_name, tool_args),
+                            "source": "antigravity",
+                        },
+                    )
             elif tool_name not in ("update_focus", "update_steps"):
                 _post(
                     port,
@@ -358,10 +479,21 @@ def main() -> int:
                 )
 
         elif event == "PostToolUse":
+            tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+            tool_name = str(tool_call.get("name") or "")
+            tool_call_id = str(tool_call.get("id") or "")
+            if tool_name in ("ask_question", "run_command"):
+                _post(
+                    port,
+                    "/tool_done",
+                    {
+                        "session_id": session_id,
+                        "tool_name": tool_name,
+                        "tool_call_id": tool_call_id,
+                    },
+                )
             err = payload.get("error")
             if err:
-                tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
-                tool_name = str(tool_call.get("name") or "工具")
                 _post(
                     port,
                     "/state",
@@ -369,7 +501,7 @@ def main() -> int:
                         "session_id": session_id,
                         "state": "error",
                         "title": title,
-                        "message": f"{tool_name} 报错：{_short(err, 26)}",
+                        "message": f"{tool_name or '工具'} 报错：{_short(err, 26)}",
                         "source": "antigravity",
                         "ttl": 9.0,
                     },
@@ -410,7 +542,8 @@ def main() -> int:
         # Never fail or block Antigravity
         pass
 
-    sys.stdout.write(json.dumps(_stdout_for_event(event), ensure_ascii=False) + "\n")
+    out_obj = custom_stdout if custom_stdout is not None else _stdout_for_event(event)
+    sys.stdout.write(json.dumps(out_obj, ensure_ascii=False) + "\n")
     sys.stdout.flush()
     return 0
 

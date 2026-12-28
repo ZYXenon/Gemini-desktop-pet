@@ -18,6 +18,7 @@ A lightweight, Codex-Pets-style **transparent desktop companion** built with **P
 
 - **7 custom seamless-loop animations** (`idle`, `thinking`, `working`, `waiting`, `completed`, `error`, `sleeping` — 61 transparent frames each) + **2 physical transition clips** (`idle_to_sleeping`, `sleeping_to_idle` — 37 frames each) with return-to-neutral switching, loaded directly from portable `assets/sprites/*_anim.webp`.
 - **Native Antigravity Hooks + auto-launch**: Opening Antigravity automatically wakes Gemi up (detached, single-instance guarded) and syncs her animation live with `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, and `Stop`!
+- **60s quick command approval & `ask_question` reminders**: When Antigravity calls `run_command`, Gemi pops a compact card with the command line, a `60s` countdown, and `允许 / 拒绝 / 交给窗口` buttons (toggleable via right-click → `Gemi 快捷审批命令 (60s)`). If 60s passes without a click, it automatically hands back to Antigravity's native confirmation box while keeping a sticky reminder in Gemi's panel until completed or cleared. When `ask_question` fires, Gemi shows **only the question body** (no options) and jumps straight to the Antigravity window on click.
 - **Gemini CLI Hooks supported**: Also ships with a hook bridge for `gemini` CLI (`~/.gemini/settings.json`).
 - **Multi-task priority resolver** (like Codex Pets): `waiting > error > working > thinking > completed > idle > sleeping`, with task count pill when 2+ sessions run concurrently.
 - **Quota monitor & dual-account reset countdowns** (via official `agy usage --json`): Shows live 5-hour / weekly progress bars and exact reset countdowns inside the double-click panel, sends smart alerts (≤20% low, ≤5% critical, ≤15m before reset, reset completed), and remembers the **other account's** last snapshot & exact `reset_time` so you get pinged when it's ready to switch back (zero tokens, zero credential access!).
@@ -142,6 +143,7 @@ gemini-pet/
 │   └── quota-panel.png       # Status panel & quota monitor screenshot
 ├── gemini_pet/
 │   ├── config.py             # States, priorities, theme colors & paths
+│   ├── approvals.py          # Pending command approvals & ask_question store
 │   ├── quota.py              # Official `agy usage --json` monitor & alerts
 │   ├── state.py              # Multi-session priority state store
 │   ├── server.py             # Localhost HTTP API + status.json watcher
@@ -150,6 +152,7 @@ gemini-pet/
 │   │   ├── antigravity_hook.py   # Antigravity hooks + auto-launcher
 │   │   └── gemini_cli_hook.py    # Gemini CLI hooks bridge
 │   └── ui/
+│       ├── approval_card.py  # Floating 60s command approval card
 │       ├── bubble.py         # Frosted floating status speech bubble
 │       └── pet_window.py     # Frameless transparent window, popover & tray
 ├── scripts/

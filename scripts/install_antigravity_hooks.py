@@ -51,11 +51,11 @@ def install() -> int:
     py_exe = _find_python().replace("\\", "/")
     script = str(HOOK_SCRIPT).replace("\\", "/")
 
-    def cmd(event: str) -> dict:
+    def cmd(event: str, timeout_s: int = 5) -> dict:
         return {
             "type": "command",
             "command": f'"{py_exe}" "{script}" {event}',
-            "timeout": 5,
+            "timeout": timeout_s,
         }
 
     for old in LEGACY_HOOK_NAMES:
@@ -67,7 +67,7 @@ def install() -> int:
         "PreToolUse": [
             {
                 "matcher": "*",
-                "hooks": [cmd("PreToolUse")],
+                "hooks": [cmd("PreToolUse", timeout_s=75)],
             }
         ],
         "PostToolUse": [

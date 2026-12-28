@@ -12,6 +12,7 @@ from PySide6.QtCore import QPoint, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QCursor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
@@ -22,10 +23,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from gemini_pet.approvals import ApprovalStore
 from gemini_pet.config import AVAILABLE_SCALES, DEFAULT_PORT, STATE_ORDER, STATES
 from gemini_pet.quota import QuotaBucket, QuotaMonitor, format_countdown, format_local_clock
 from gemini_pet.sprite_engine import SpriteEngine, draw_four_point_star
 from gemini_pet.state import PetStateStore, ResolvedState, TaskStatus, save_user_config
+from gemini_pet.ui.approval_card import ApprovalCard
 from gemini_pet.ui.bubble import SpeechBubble
 
 
@@ -172,6 +175,60 @@ class _SessionCard(QPushButton):
         )
 
 
+class _AlertCard(QFrame):
+    """Clickable multi-line alert card that wraps cleanly inside ControlPopover."""
+
+    clicked = Signal()
+
+    def __init__(
+        self,
+        header: str,
+        body: str,
+        bg_rgba: str,
+        hover_rgba: str,
+        border_rgba: str,
+        header_color: str,
+        body_color: str,
+        tooltip: str = "",
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("alertCard")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        if tooltip:
+            self.setToolTip(tooltip)
+        self.setStyleSheet(
+            f"QFrame#alertCard {{ background: {bg_rgba}; border: 1px solid {border_rgba}; border-radius: 8px; }}"
+            f"QFrame#alertCard:hover {{ background: {hover_rgba}; }}"
+        )
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(9, 6, 9, 6)
+        lay.setSpacing(2)
+
+        head_lbl = QLabel(header)
+        head_lbl.setWordWrap(True)
+        head_lbl.setStyleSheet(
+            f"color: {header_color}; font-size: 10px; font-weight: 700; background: transparent; border: none;"
+        )
+        head_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lay.addWidget(head_lbl)
+
+        body_lbl = QLabel(body)
+        body_lbl.setWordWrap(True)
+        body_lbl.setStyleSheet(
+            f"color: {body_color}; font-size: 10px; background: transparent; border: none;"
+        )
+        body_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lay.addWidget(body_lbl)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
 def _build_tray_icon() -> QIcon:
     pm = QPixmap(64, 64)
     pm.fill(Qt.GlobalColor.transparent)
@@ -298,6 +355,15 @@ class ControlPopover(QWidget):
         )
         self._sessions_layout.addWidget(self._empty_tasks_lbl)
         root.addWidget(self._sessions_container)
+
+        # --- Sticky pending approvals / ask_question reminders ---
+        self._alerts_container = QWidget()
+        self._alerts_layout = QVBoxLayout(self._alerts_container)
+        self._alerts_layout.setContentsMargins(0, 0, 0, 0)
+        self._alerts_layout.setSpacing(5)
+        self._alerts_container.hide()
+        self._last_alerts_sig: tuple = ()
+        root.addWidget(self._alerts_container)
 
         # --- Quota monitoring card ---
         quota_box = QWidget()
@@ -510,6 +576,76 @@ class ControlPopover(QWidget):
         self.layout().activate()
         self.resize(self.width(), self.sizeHint().height())
 
+    def update_alerts(self, approvals: list, questions: list) -> None:
+        """Show sticky pending command approvals and ask_question body-only cards."""
+        sig = (
+            tuple((a.id, a.title, a.command[:60], a.status) for a in approvals),
+            tuple((q.session_id, q.title, q.question) for q in questions),
+        )
+        if sig == self._last_alerts_sig:
+            return
+        self._last_alerts_sig = sig
+
+        while self._alerts_layout.count():
+            child = self._alerts_layout.takeAt(0)
+            w = child.widget()
+            if w is not None:
+                w.deleteLater()
+
+        if not approvals and not questions:
+            self._alerts_container.hide()
+            self._alerts_layout.activate()
+            self.layout().activate()
+            self.resize(self.width(), self.sizeHint().height())
+            return
+
+        for a in approvals[:3]:
+            tag = "⚡ 命令待审批（已转交窗口）" if a.status == "handed_off" else "⚡ 命令待审批"
+            cmd_preview = " ".join(a.command.split())
+            if len(cmd_preview) > 96:
+                cmd_preview = cmd_preview[:95] + "…"
+            card = _AlertCard(
+                header=tag,
+                body=f"{a.title}：{cmd_preview}" if a.title else cmd_preview,
+                bg_rgba="rgba(120, 53, 15, 165)",
+                hover_rgba="rgba(146, 64, 14, 215)",
+                border_rgba="rgba(245, 158, 11, 180)",
+                header_color="#FDE68A",
+                body_color="#FEF3C7",
+                tooltip="点击跳转到 Antigravity 对应窗口处理审批",
+                parent=self._alerts_container,
+            )
+            card.clicked.connect(
+                lambda sid=a.session_id, nm=a.title: self.open_session.emit(sid, nm, "antigravity")
+            )
+            self._alerts_layout.addWidget(card)
+
+        for q in questions[:3]:
+            q_text = q.question.strip() or "有选择等你确认"
+            if len(q_text) > 120:
+                q_text = q_text[:119] + "…"
+            # Show ONLY question body — NO options!
+            card = _AlertCard(
+                header=f"？ {q.title}" if q.title else "？ 等待你做选择",
+                body=q_text,
+                bg_rgba="rgba(49, 46, 129, 175)",
+                hover_rgba="rgba(67, 56, 202, 220)",
+                border_rgba="rgba(129, 140, 248, 170)",
+                header_color="#C7D2FE",
+                body_color="#E0E7FF",
+                tooltip="点击跳转到 Antigravity 窗口作答",
+                parent=self._alerts_container,
+            )
+            card.clicked.connect(
+                lambda sid=q.session_id, nm=q.title: self.open_session.emit(sid, nm, "antigravity")
+            )
+            self._alerts_layout.addWidget(card)
+
+        self._alerts_container.show()
+        self._alerts_layout.activate()
+        self.layout().activate()
+        self.resize(self.width(), self.sizeHint().height())
+
     def position_near(self, anchor_rect) -> None:
         screen = QApplication.screenAt(anchor_rect.center()) or QApplication.primaryScreen()
         wh = self.windowHandle()
@@ -540,6 +676,7 @@ class GeminiPetWindow(QWidget):
     state_changed_signal = Signal()
     quota_updated_signal = Signal()
     quota_alert_signal = Signal(str, str, str)
+    approval_changed_signal = Signal()
 
     def __init__(
         self,
@@ -547,17 +684,20 @@ class GeminiPetWindow(QWidget):
         user_config: dict,
         port: int = DEFAULT_PORT,
         quota_monitor: Optional[QuotaMonitor] = None,
+        approval_store: Optional[ApprovalStore] = None,
     ) -> None:
         super().__init__(None)
         self.store = store
         self.user_config = user_config
         self.port = port
         self.quota_monitor = quota_monitor
+        self.approval_store = approval_store
         self._scale = float(user_config.get("scale", 1.0))
         self._always_on_top = bool(user_config.get("always_on_top", True))
         self._show_bubbles = bool(user_config.get("show_bubbles", True))
         self._lock_position = bool(user_config.get("lock_position", False))
         self._quota_alerts = bool(user_config.get("quota_alerts", True))
+        self._quick_approval = bool(user_config.get("quick_approval", True))
 
         self._dragging = False
         self._drag_moved = False
@@ -572,6 +712,9 @@ class GeminiPetWindow(QWidget):
         self.engine = SpriteEngine()
         self.bubble = SpeechBubble()
         self.bubble.clicked.connect(self._on_bubble_clicked)
+
+        self.approval_card = ApprovalCard()
+        self.approval_card.decided.connect(self._on_approval_decided)
 
         self.popover = ControlPopover(port=port)
         self.popover.preview_state.connect(self._preview_state)
@@ -588,6 +731,7 @@ class GeminiPetWindow(QWidget):
         self.state_changed_signal.connect(self._refresh_state_immediately)
         self.quota_updated_signal.connect(self._refresh_quota_ui)
         self.quota_alert_signal.connect(self._on_quota_alert)
+        self.approval_changed_signal.connect(self._refresh_approvals_ui)
 
         self._anim_timer = QTimer(self)
         self._anim_timer.timeout.connect(self._on_frame)
@@ -695,7 +839,12 @@ class GeminiPetWindow(QWidget):
         meta = STATES.get(resolved.state, STATES["idle"])
         if resolved.bubble_token != self._last_bubble_token:
             self._last_bubble_token = resolved.bubble_token
-            if self._show_bubbles and not self.popover.isVisible() and (resolved.message or resolved.title):
+            if (
+                self._show_bubbles
+                and not self.popover.isVisible()
+                and not self.approval_card.isVisible()
+                and (resolved.message or resolved.title)
+            ):
                 duration: Optional[int] = None if meta.sticky else (6500 if resolved.state == "completed" else 5200)
                 if resolved.state in ("working", "thinking"):
                     duration = 4800
@@ -792,6 +941,8 @@ class GeminiPetWindow(QWidget):
                 self.bubble.reposition(self._anchor_top_center())
             if self.popover.isVisible():
                 self.popover.position_near(self.frameGeometry())
+            if self.approval_card.isVisible():
+                self.approval_card.position_near(self.frameGeometry())
             event.accept()
             return
         super().mouseMoveEvent(event)
@@ -807,6 +958,8 @@ class GeminiPetWindow(QWidget):
                     self.bubble.reposition(self._anchor_top_center())
                 if self.popover.isVisible():
                     self.popover.position_near(self.frameGeometry())
+                if self.approval_card.isVisible():
+                    self.approval_card.position_near(self.frameGeometry())
             else:
                 self._on_pet_clicked()
             event.accept()
@@ -855,9 +1008,70 @@ class GeminiPetWindow(QWidget):
             self.bubble.hide()
             self.popover.update_status(self._current_resolved)
             self._refresh_quota_ui()
+            if self.approval_store is not None:
+                self.popover.update_alerts(
+                    self.approval_store.get_sticky_approvals(),
+                    self.approval_store.get_questions(),
+                )
             self.popover.position_near(self.frameGeometry())
             self.popover.show()
             self.popover.raise_()
+
+    def _refresh_approvals_ui(self) -> None:
+        if self.approval_store is None:
+            return
+        pending = self.approval_store.get_active_pending_approval()
+        if pending is not None:
+            if self.approval_card.current_id != pending.id:
+                self.bubble.hide()
+                self.popover.hide()
+                self.approval_card.show_item(pending, self.frameGeometry())
+        else:
+            if self.approval_card.isVisible():
+                self.approval_card.clear_item()
+
+        if self.popover.isVisible():
+            old_h = self.popover.height()
+            self.popover.update_alerts(
+                self.approval_store.get_sticky_approvals(),
+                self.approval_store.get_questions(),
+            )
+            if self.popover.height() != old_h:
+                self.popover.position_near(self.frameGeometry())
+
+    def _on_approval_decided(self, approval_id: str, decision: str) -> None:
+        if self.approval_store is None:
+            return
+        item = self.approval_store.resolve_approval(approval_id, decision)
+        if item is not None:
+            if decision == "ask":
+                self.store.update(
+                    state="waiting",
+                    title=item.title,
+                    message="有命令待审批（已转交窗口）",
+                    session_id=item.session_id,
+                    source="antigravity",
+                    show_bubble=False,
+                )
+                _focus_antigravity_window(title_hint=item.title, exclude_hwnd=int(self.winId()))
+            elif decision == "deny":
+                self.store.update(
+                    state="idle",
+                    title=item.title,
+                    message="已拒绝该命令执行",
+                    session_id=item.session_id,
+                    source="antigravity",
+                    ttl=3.0,
+                )
+        self._refresh_approvals_ui()
+        self._sync_state()
+
+    def _toggle_quick_approval(self, checked: bool) -> None:
+        self._quick_approval = checked
+        self.user_config["quick_approval"] = checked
+        save_user_config(self.user_config)
+        if self.approval_store is not None:
+            self.approval_store.set_enabled(checked)
 
     def _refresh_quota_ui(self) -> None:
         if self.quota_monitor is not None:
@@ -941,7 +1155,10 @@ class GeminiPetWindow(QWidget):
 
     def _clear_all_tasks(self) -> None:
         self.store.clear_all()
+        if self.approval_store is not None:
+            self.approval_store.clear_all_resolved()
         self.bubble.hide()
+        self._refresh_approvals_ui()
         self._sync_state()
 
     def _set_scale(self, new_scale: float) -> None:
@@ -963,6 +1180,7 @@ class GeminiPetWindow(QWidget):
         save_user_config(self.user_config)
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, checked)
         self.bubble.set_always_on_top(checked)
+        self.approval_card.set_always_on_top(checked)
         self.popover.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, checked)
         self.show()
 
@@ -1059,6 +1277,13 @@ class GeminiPetWindow(QWidget):
             switch_login_act = QAction("切换 Antigravity 登录…", menu)
             switch_login_act.triggered.connect(self._switch_antigravity_login)
             menu.addAction(switch_login_act)
+
+        if self.approval_store is not None:
+            qa_act = QAction("Gemi 快捷审批命令 (60s)", menu)
+            qa_act.setCheckable(True)
+            qa_act.setChecked(self._quick_approval)
+            qa_act.triggered.connect(self._toggle_quick_approval)
+            menu.addAction(qa_act)
 
         menu.addSeparator()
 
