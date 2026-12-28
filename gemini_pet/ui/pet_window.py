@@ -504,7 +504,10 @@ class ControlPopover(QWidget):
         self.resize(self.width(), self.sizeHint().height())
 
     def position_near(self, anchor_rect) -> None:
-        screen = self.screen()
+        screen = QApplication.screenAt(anchor_rect.center()) or QApplication.primaryScreen()
+        wh = self.windowHandle()
+        if wh is not None and screen is not None and wh.screen() is not screen:
+            wh.setScreen(screen)
         x = anchor_rect.center().x() - self.width() // 2
         y = anchor_rect.top() - self.height() - 6
         if screen is not None:
@@ -793,6 +796,10 @@ class GeminiPetWindow(QWidget):
             if self._drag_moved:
                 self._clamp_to_screen()
                 self._save_position()
+                if self.bubble.isVisible():
+                    self.bubble.reposition(self._anchor_top_center())
+                if self.popover.isVisible():
+                    self.popover.position_near(self.frameGeometry())
             else:
                 self._on_pet_clicked()
             event.accept()

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QApplication, QWidget
 
 from gemini_pet.config import STATES
 
@@ -91,7 +91,10 @@ class SpeechBubble(QWidget):
 
     def reposition(self, anchor_top_center: tuple[int, int]) -> None:
         ax, ay = anchor_top_center
-        screen = self.screen()
+        screen = QApplication.screenAt(QPoint(int(ax), int(ay))) or QApplication.primaryScreen()
+        wh = self.windowHandle()
+        if wh is not None and screen is not None and wh.screen() is not screen:
+            wh.setScreen(screen)
         x = ax - self.width() // 2
         y = ay - self.height() + 6
         if screen is not None:
