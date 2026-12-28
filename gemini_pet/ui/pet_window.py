@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import os
 import json
 from typing import Optional
 
@@ -22,8 +24,151 @@ from PySide6.QtWidgets import (
 from gemini_pet.config import AVAILABLE_SCALES, DEFAULT_PORT, STATE_ORDER, STATES
 from gemini_pet.quota import QuotaBucket, QuotaMonitor, format_countdown, format_local_clock
 from gemini_pet.sprite_engine import SpriteEngine, draw_four_point_star
-from gemini_pet.state import PetStateStore, ResolvedState, save_user_config
+from gemini_pet.state import PetStateStore, ResolvedState, TaskStatus, save_user_config
 from gemini_pet.ui.bubble import SpeechBubble
+
+
+def _focus_antigravity_window(title_hint: str = "", exclude_hwnd: int = 0) -> tuple[bool, bool]:
+    """Bring the matching Antigravity window to foreground on Windows.
+
+    Returns (found_any_window, matched_title_exactly).
+    """
+    if os.name != "nt":
+        return False, False
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        SW_RESTORE = 9
+
+        candidates: list[tuple[int, str, str]] = []
+
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        def _enum_cb(hwnd, _lparam):
+            if int(hwnd) == int(exclude_hwnd):
+                return True
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            wtitle = buf.value.strip()
+            if not wtitle or "Gemi - Gemini Desktop Pet" in wtitle:
+                return True
+
+            pid = ctypes.c_ulong(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            exe_name = ""
+            if pid.value:
+                hp = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+                if hp:
+                    try:
+                        pbuf = ctypes.create_unicode_buffer(512)
+                        psize = ctypes.c_ulong(512)
+                        if kernel32.QueryFullProcessImageNameW(hp, 0, pbuf, ctypes.byref(psize)):
+                            exe_name = os.path.basename(pbuf.value).lower()
+                    finally:
+                        kernel32.CloseHandle(hp)
+            if "antigravity" in exe_name:
+                candidates.append((int(hwnd), wtitle, exe_name))
+            return True
+
+        user32.EnumWindows(_enum_cb, 0)
+        if not candidates:
+            return False, False
+
+        hint_low = (title_hint or "").strip().lower()
+        target_hwnd: Optional[int] = None
+        exact_match = False
+
+        if hint_low and not hint_low.startswith("会话 #"):
+            # Direct substring match first (e.g. "Gemini Desktop Pet" in "Gemini Desktop Pet Development")
+            for hwnd, wtitle, _ in candidates:
+                wt_low = wtitle.lower()
+                if hint_low in wt_low or wt_low in hint_low:
+                    target_hwnd = hwnd
+                    exact_match = True
+                    break
+            # Fallback: score by overlapping words
+            if target_hwnd is None:
+                hwords = {w for w in hint_low.replace("-", " ").replace("_", " ").split() if len(w) >= 3}
+                best_score = 0
+                for hwnd, wtitle, _ in candidates:
+                    wwords = {w for w in wtitle.lower().replace("-", " ").replace("_", " ").split() if len(w) >= 3}
+                    score = len(hwords & wwords)
+                    if score > best_score:
+                        best_score = score
+                        target_hwnd = hwnd
+                        exact_match = True
+
+        if target_hwnd is None:
+            target_hwnd = candidates[0][0]
+
+        if user32.IsIconic(target_hwnd):
+            user32.ShowWindow(target_hwnd, SW_RESTORE)
+        user32.SetForegroundWindow(target_hwnd)
+        return True, exact_match
+    except Exception:
+        return False, False
+
+
+class _SessionCard(QPushButton):
+    """Single clickable rounded card showing only status dot, session name, and arrow."""
+
+    def __init__(self, session_id: str, title: str, state: str, source: str, parent=None) -> None:
+        super().__init__(parent)
+        self.session_id = session_id
+        self.session_title = title
+        self.session_source = source
+        meta = STATES.get(state, STATES["idle"])
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(32)
+        self.setToolTip(f"{meta.label} · 点击跳转到 Antigravity 对应会话")
+        self.setStyleSheet(
+            "QPushButton { background: rgba(30, 41, 59, 195); border: 1px solid rgba(148, 163, 184, 55);"
+            "border-radius: 8px; text-align: left; padding: 0 10px; }"
+            f"QPushButton:hover {{ background: rgba(45, 55, 78, 235); border-color: {meta.accent_hex}; }}"
+            "QPushButton:pressed { background: rgba(67, 56, 202, 180); }"
+        )
+        self._accent = QColor(meta.accent_hex)
+        self._state_short = meta.short_label
+        self._display_name = title or session_id
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w, h = self.width(), self.height()
+
+        # Status dot
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(self._accent)
+        p.drawEllipse(QRectF(10, (h - 7) / 2.0, 7, 7))
+
+        # Compact right arrow + state badge text
+        right_w = 56
+        badge_font = QFont("Microsoft YaHei UI", 8)
+        p.setFont(badge_font)
+        p.setPen(self._accent.lighter(130))
+        p.drawText(
+            QRectF(w - right_w - 8, 0, right_w, h),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            f"{self._state_short} ↗",
+        )
+
+        # Elided session name ONLY (no thinking text!)
+        name_font = QFont("Microsoft YaHei UI", 9)
+        p.setFont(name_font)
+        p.setPen(QColor("#E2E8F0"))
+        avail_w = max(40, w - 26 - right_w - 14)
+        elided = p.fontMetrics().elidedText(self._display_name, Qt.TextElideMode.ElideRight, int(avail_w))
+        p.drawText(
+            QRectF(24, 0, avail_w, h),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            elided,
+        )
 
 
 def _build_tray_icon() -> QIcon:
@@ -95,6 +240,7 @@ class ControlPopover(QWidget):
     clear_tasks = Signal()
     refresh_quota = Signal()
     switch_account = Signal()
+    open_session = Signal(str, str, str)  # (session_id, title, source)
 
     def __init__(self, port: int = DEFAULT_PORT) -> None:
         super().__init__(None)
@@ -133,13 +279,19 @@ class ControlPopover(QWidget):
         self._status_lbl.setStyleSheet("color: #C7D2FE; font-size: 11px;")
         root.addWidget(self._status_lbl)
 
-        self._tasks_lbl = QLabel("暂无活跃任务")
-        self._tasks_lbl.setWordWrap(True)
-        self._tasks_lbl.setStyleSheet(
-            "color: #CBD5E1; background: rgba(30, 41, 59, 175);"
-            "border-radius: 8px; padding: 6px 9px; font-size: 11px;"
+        self._sessions_container = QWidget()
+        self._sessions_layout = QVBoxLayout(self._sessions_container)
+        self._sessions_layout.setContentsMargins(0, 0, 0, 0)
+        self._sessions_layout.setSpacing(5)
+        self._last_sessions_sig: tuple = ()
+
+        self._empty_tasks_lbl = QLabel("暂无活跃会话")
+        self._empty_tasks_lbl.setStyleSheet(
+            "color: #94A3B8; background: rgba(30, 41, 59, 150);"
+            "border-radius: 8px; padding: 6px 10px; font-size: 11px;"
         )
-        root.addWidget(self._tasks_lbl)
+        self._sessions_layout.addWidget(self._empty_tasks_lbl)
+        root.addWidget(self._sessions_container)
 
         # --- Quota monitoring card ---
         quota_box = QWidget()
@@ -277,32 +429,53 @@ class ControlPopover(QWidget):
 
         self.adjustSize()
 
+    @staticmethod
+    def _session_display_name(t: TaskStatus) -> str:
+        if t.title:
+            return t.title
+        sid_clean = t.session_id.replace("-", "")
+        if sid_clean and t.session_id not in ("default", "__demo__", "quota-alert"):
+            return f"会话 #{sid_clean[-4:]}"
+        return STATES.get(t.state, STATES["idle"]).label
+
     def update_status(self, resolved: ResolvedState) -> None:
         meta = STATES.get(resolved.state, STATES["idle"])
         count = len(resolved.active_tasks)
-        count_html = f" · <span style='color:#E2E8F0'>{count} 个活跃任务</span>" if count > 0 else ""
+        count_html = f" · <span style='color:#E2E8F0'>{count} 个活跃会话</span>" if count > 0 else ""
         self._status_lbl.setText(f"当前状态：<b style='color:{meta.accent_hex}'>{meta.label}</b>{count_html}")
-        if resolved.active_tasks:
-            lines = []
-            for t in resolved.active_tasks[:5]:
-                t_meta = STATES.get(t.state, STATES["idle"])
-                label = f"[{t_meta.short_label}]"
-                sid_clean = t.session_id.replace("-", "")
-                short_tag = f"#{sid_clean[-4:]}" if (sid_clean and t.session_id not in ("default", "__demo__", "quota-alert")) else ""
-                if t.title:
-                    title = f" {t.title}:" if (not short_tag or short_tag in t.title) else f" {t.title}({short_tag}):"
-                elif short_tag:
-                    title = f" {short_tag}:"
-                else:
-                    title = ""
-                msg = t.message or t_meta.default_message
-                lines.append(f"{label}{title} {msg}")
-            if count > 5:
-                lines.append(f"…还有 {count - 5} 个任务")
-            self._tasks_lbl.setText("\n".join(lines))
+
+        items = resolved.active_tasks[:6]
+        sig = tuple((t.session_id, self._session_display_name(t), t.state, t.source) for t in items)
+        if sig == self._last_sessions_sig:
+            return
+        self._last_sessions_sig = sig
+
+        # Rebuild per-session clickable cards
+        while self._sessions_layout.count():
+            child = self._sessions_layout.takeAt(0)
+            w = child.widget()
+            if w is not None and w is not self._empty_tasks_lbl:
+                w.deleteLater()
+
+        if items:
+            self._empty_tasks_lbl.hide()
+            self._sessions_container.setFixedHeight(len(items) * 32 + max(0, len(items) - 1) * 5)
+            for t in items:
+                name = self._session_display_name(t)
+                card = _SessionCard(t.session_id, name, t.state, t.source, self._sessions_container)
+                card.clicked.connect(
+                    lambda _=False, sid=t.session_id, nm=name, src=t.source: self.open_session.emit(sid, nm, src)
+                )
+                self._sessions_layout.addWidget(card)
         else:
-            self._tasks_lbl.setText("暂无活跃任务（等待 Hook 或 HTTP 调用）")
-        self.adjustSize()
+            self._sessions_container.setMinimumHeight(0)
+            self._sessions_container.setMaximumHeight(16777215)
+            self._empty_tasks_lbl.show()
+            self._sessions_layout.addWidget(self._empty_tasks_lbl)
+
+        self._sessions_layout.activate()
+        self.layout().activate()
+        self.resize(self.width(), self.sizeHint().height())
 
     def position_near(self, anchor_rect) -> None:
         screen = self.screen()
@@ -366,6 +539,7 @@ class GeminiPetWindow(QWidget):
         self.popover.clear_tasks.connect(self._clear_all_tasks)
         self.popover.refresh_quota.connect(self._refresh_quota_now)
         self.popover.switch_account.connect(self._switch_quota_account)
+        self.popover.open_session.connect(self._open_session_in_antigravity)
 
         self._init_window()
         self._init_tray()
@@ -640,6 +814,30 @@ class GeminiPetWindow(QWidget):
         if self.quota_monitor is not None:
             self.quota_monitor.switch_active_account()
             self._refresh_quota_ui()
+
+    def _open_session_in_antigravity(self, session_id: str, title: str, source: str) -> None:
+        if session_id in ("quota-alert", "__demo__"):
+            return
+        found, exact = _focus_antigravity_window(title_hint=title, exclude_hwnd=int(self.winId()))
+        self.popover.hide()
+        if found and not exact and self._show_bubbles:
+            self.bubble.show_message(
+                "idle",
+                f"已切回 Antigravity，请在窗口内选择「{title}」",
+                "跳转会话",
+                0,
+                self._anchor_top_center(),
+                3600,
+            )
+        elif not found and self._show_bubbles:
+            self.bubble.show_message(
+                "idle",
+                "未找到正在运行的 Antigravity 窗口",
+                "提示",
+                0,
+                self._anchor_top_center(),
+                3000,
+            )
 
     def _on_quota_alert(self, state: str, title: str, message: str) -> None:
         self.store.update(

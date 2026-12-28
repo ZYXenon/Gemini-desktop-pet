@@ -24,8 +24,10 @@ from typing import Any, Dict
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
 LOCK_FILE = DATA_DIR / ".autostart.lock"
+TITLE_CACHE_FILE = DATA_DIR / "session_titles.json"
 DEFAULT_PORT = 47621
 AUTOSTART_COOLDOWN_SECONDS = 20.0
+TITLE_CACHE_TTL_SECONDS = 60.0
 
 
 def _short(text: Any, limit: int = 38) -> str:
@@ -119,7 +121,61 @@ def _friendly_tool_label(tool_name: str, args: dict | None) -> str:
     return label
 
 
+def _fetch_conversation_title(session_id: str) -> str:
+    """Query the documented local ConversationService for the real session title."""
+    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    if not (addr and token and session_id and session_id != "antigravity"):
+        return ""
+
+    now = time.time()
+    cache: Dict[str, dict] = {}
+    if TITLE_CACHE_FILE.exists():
+        try:
+            loaded = json.loads(TITLE_CACHE_FILE.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cache = loaded
+        except Exception:
+            cache = {}
+
+    entry = cache.get(session_id)
+    if isinstance(entry, dict) and now - float(entry.get("ts", 0)) < TITLE_CACHE_TTL_SECONDS:
+        return str(entry.get("title") or "")
+
+    try:
+        req = urllib.request.Request(
+            f"http://{addr}/product.v1.ConversationService/GetConversation",
+            data=json.dumps({"conversationId": session_id}).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-antigravity-csrf-token": token,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=0.22) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        ann = data.get("annotations") if isinstance(data.get("annotations"), dict) else {}
+        st = data.get("state") if isinstance(data.get("state"), dict) else {}
+        title = _short(ann.get("title") or st.get("summary") or "", 36)
+        if title:
+            cache[session_id] = {"title": title, "ts": now}
+            # Keep cache compact
+            if len(cache) > 50:
+                oldest = sorted(cache.items(), key=lambda kv: float(kv[1].get("ts", 0)))[:20]
+                for k, _ in oldest:
+                    cache.pop(k, None)
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            TITLE_CACHE_FILE.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+        return title
+    except Exception:
+        return str(entry.get("title") or "") if isinstance(entry, dict) else ""
+
+
 def _project_title(payload: Dict[str, Any], session_id: str = "") -> str:
+    real_title = _fetch_conversation_title(session_id)
+    if real_title:
+        return real_title
     ws = payload.get("workspacePaths")
     if isinstance(ws, list) and ws:
         return Path(str(ws[0])).name or "Antigravity"
