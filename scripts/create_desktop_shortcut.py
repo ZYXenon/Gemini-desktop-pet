@@ -17,25 +17,57 @@ import subprocess
 import sys
 from pathlib import Path
 
-from PIL import Image
+import numpy as np
+from PIL import Image, ImageDraw
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-IDLE_SPRITE = PROJECT_ROOT / "assets" / "sprites" / "idle.png"
 ICON_PATH = PROJECT_ROOT / "assets" / "gemi.ico"
 
 
-def _build_icon() -> Path | None:
-    if not IDLE_SPRITE.exists():
-        return None
-    img = Image.open(IDLE_SPRITE).convert("RGBA")
-    # Crop slightly tighter around head/upper body so Gemi looks super crisp at small icon sizes
-    w, h = img.size
-    crop = img.crop((int(w * 0.08), int(h * 0.02), int(w * 0.92), int(h * 0.86)))
-    side = max(crop.size)
-    square = Image.new("RGBA", (side, side), (0, 0, 0, 0))
-    square.paste(crop, ((side - crop.width) // 2, (side - crop.height) // 2), crop)
+def _build_icon() -> Path:
+    """Render a crisp minimalist Gemini 4-point star icon (256px supersampled)."""
+    size = 512
+    # Rounded-square deep navy badge so the star pops cleanly on light & dark desktops
+    base = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(base)
+    pad = 24
+    draw.rounded_rectangle(
+        [pad, pad, size - pad, size - pad],
+        radius=116,
+        fill=(18, 22, 42, 255),
+        outline=(99, 102, 241, 140),
+        width=6,
+    )
+
+    # Smooth Gemini 4-point concave star mask via superellipse curve: |x|^p + |y|^p <= r^p
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    cx = (size - 1) / 2.0
+    cy = (size - 1) / 2.0
+    nx = (xx - cx) / 168.0
+    ny = (yy - cy) / 168.0
+    p = 0.56
+    dist = np.abs(nx) ** p + np.abs(ny) ** p
+    # Anti-aliased edge
+    alpha = np.clip((1.0 - dist) / 0.045, 0.0, 1.0) * 255.0
+
+    # Smooth diagonal Gemini gradient: royal blue -> violet -> soft magenta-pink
+    t = np.clip((nx + 0.75) * 0.52 + (ny + 0.75) * 0.25, 0.0, 1.0)
+    c0 = np.array([66.0, 133.0, 244.0])   # #4285F4 blue
+    c1 = np.array([139.0, 92.0, 246.0])   # #8B5CF6 violet
+    c2 = np.array([236.0, 72.0, 153.0])   # #EC4899 pink
+    rgb = np.where(
+        t[:, :, None] < 0.5,
+        c0 + (c1 - c0) * (t[:, :, None] * 2.0),
+        c1 + (c2 - c1) * ((t[:, :, None] - 0.5) * 2.0),
+    )
+    star_arr = np.clip(np.dstack([rgb, alpha]), 0, 255).astype(np.uint8)
+    star = Image.fromarray(star_arr, mode="RGBA")
+    base.alpha_composite(star)
+
+    # Save multi-resolution Windows ICO
     sizes = [(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
-    square.save(ICON_PATH, format="ICO", sizes=sizes)
+    master = base.resize((256, 256), Image.Resampling.LANCZOS)
+    master.save(ICON_PATH, format="ICO", sizes=sizes)
     return ICON_PATH
 
 
