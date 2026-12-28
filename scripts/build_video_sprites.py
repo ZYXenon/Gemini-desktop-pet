@@ -70,7 +70,13 @@ def _remove_green_fast(img: Image.Image) -> Image.Image:
     return _cleanup_speckles(clean)
 
 
-def process_video(video_path: Path, state: str, fps: float = 12.0, ping_pong: bool = False) -> int:
+def process_video(
+    video_path: Path,
+    state: str,
+    fps: float = 12.0,
+    ping_pong: bool = False,
+    fixed_canvas: bool = True,
+) -> int:
     if not video_path.exists():
         print(f"[build_video] ERROR: video not found: {video_path}", file=sys.stderr)
         return 1
@@ -104,27 +110,36 @@ def process_video(video_path: Path, state: str, fps: float = 12.0, ping_pong: bo
         print("[build_video] ERROR: all frames became transparent!", file=sys.stderr)
         return 1
 
-    # Add tiny padding around union crop
-    pad = 4
     cw_src, ch_src = cleaned_frames[0].size
-    ux0 = max(0, union_x0 - pad)
-    uy0 = max(0, union_y0 - pad)
-    ux1 = min(cw_src, union_x1 + pad)
-    uy1 = min(ch_src, union_y1 + pad)
-    crop_w = ux1 - ux0
-    crop_h = uy1 - uy0
+    if fixed_canvas:
+        # Uniform full-canvas mapping: guarantees 0.00px size pop across ALL clips sharing a camera frame!
+        ux0, uy0, ux1, uy1 = 0, 0, cw_src, ch_src
+        scale = min(SPRITE_CELL_SIZE / max(cw_src, 1), SPRITE_CELL_SIZE / max(ch_src, 1))
+        out_w = max(1, int(round(cw_src * scale)))
+        out_h = max(1, int(round(ch_src * scale)))
+        paste_x = (SPRITE_CELL_SIZE - out_w) // 2
+        paste_y = (SPRITE_CELL_SIZE - out_h) // 2
+    else:
+        # Add tiny padding around union crop
+        pad = 4
+        ux0 = max(0, union_x0 - pad)
+        uy0 = max(0, union_y0 - pad)
+        ux1 = min(cw_src, union_x1 + pad)
+        uy1 = min(ch_src, union_y1 + pad)
+        crop_w = ux1 - ux0
+        crop_h = uy1 - uy0
 
-    # Fit union box uniformly into SPRITE_CELL_SIZE cell (zero jitter across frames!)
-    safe_margin = int(SPRITE_CELL_SIZE * 0.04)
-    target_w = SPRITE_CELL_SIZE - safe_margin * 2
-    target_h = SPRITE_CELL_SIZE - safe_margin * 2
-    scale = min(target_w / max(crop_w, 1), target_h / max(crop_h, 1))
-    out_w = max(1, int(round(crop_w * scale)))
-    out_h = max(1, int(round(crop_h * scale)))
-    paste_x = (SPRITE_CELL_SIZE - out_w) // 2
-    baseline_margin = int(SPRITE_CELL_SIZE * 0.07)
-    paste_y = SPRITE_CELL_SIZE - baseline_margin - out_h
-    paste_y = max(safe_margin, min(paste_y, SPRITE_CELL_SIZE - safe_margin - out_h))
+        # Fit union box uniformly into SPRITE_CELL_SIZE cell (zero jitter across frames!)
+        safe_margin = int(SPRITE_CELL_SIZE * 0.04)
+        target_w = SPRITE_CELL_SIZE - safe_margin * 2
+        target_h = SPRITE_CELL_SIZE - safe_margin * 2
+        scale = min(target_w / max(crop_w, 1), target_h / max(crop_h, 1))
+        out_w = max(1, int(round(crop_w * scale)))
+        out_h = max(1, int(round(crop_h * scale)))
+        paste_x = (SPRITE_CELL_SIZE - out_w) // 2
+        baseline_margin = int(SPRITE_CELL_SIZE * 0.07)
+        paste_y = SPRITE_CELL_SIZE - baseline_margin - out_h
+        paste_y = max(safe_margin, min(paste_y, SPRITE_CELL_SIZE - safe_margin - out_h))
 
     if ping_pong and len(cleaned_frames) > 2:
         cleaned_frames = cleaned_frames + cleaned_frames[-2:0:-1]
@@ -180,8 +195,9 @@ def main() -> int:
     parser.add_argument("--state", default="idle", help="Target state key (idle/working/waiting/...)")
     parser.add_argument("--fps", type=float, default=12.0, help="Frames per second (default: 12)")
     parser.add_argument("--ping-pong", action="store_true", help="Mirror playback for guaranteed loop continuity")
+    parser.add_argument("--crop-tight", action="store_true", help="Crop per-clip union bbox instead of uniform full-canvas scaling")
     args = parser.parse_args()
-    return process_video(Path(args.video), args.state, fps=args.fps, ping_pong=args.ping_pong)
+    return process_video(Path(args.video), args.state, fps=args.fps, ping_pong=args.ping_pong, fixed_canvas=not args.crop_tight)
 
 
 if __name__ == "__main__":

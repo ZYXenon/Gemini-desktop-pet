@@ -634,8 +634,8 @@ class SpriteEngine:
 
         # 4. Draw the mascot sprite (real bridge clip / unwind-to-neutral / crisp loop!)
         render_state = self._current_state
-        sprite_size = 180.0 * scale
-        target = QRectF(-sprite_size / 2, -sprite_size + 12.0 * scale, sprite_size, sprite_size)
+        sprite_size = 196.0 * scale
+        target = QRectF(-sprite_size / 2, -sprite_size + 14.0 * scale, sprite_size, sprite_size)
         has_dedicated_loop = (render_state in self._animations) or (self._mode == "bridge")
 
         if has_dedicated_loop:
