@@ -268,6 +268,102 @@ class QuotaMonitor:
             self._on_update()
         return new_label
 
+    def launch_official_account_switch(self) -> tuple[bool, str]:
+        """Open a visible terminal running the official `agy logout` then `agy login`.
+
+        Never touches credential files or OAuth tokens directly. Once the user
+        completes browser sign-in, refreshes quota so auto-detect switches the
+        panel label cleanly.
+        """
+        if not self._agy_path:
+            self._agy_path = find_agy_executable()
+        if not self._agy_path:
+            return False, "未检测到 agy CLI，无法发起切换登录"
+
+        if os.name == "nt":
+            escaped = self._agy_path.replace("'", "''")
+            ps_cmd = (
+                "Write-Host '=== Gemi · 切换 Antigravity 账号 ===' -ForegroundColor Cyan; "
+                "Write-Host '正在退出当前登录并打开浏览器，请在浏览器中选择目标 Google 账号…' -ForegroundColor Gray; "
+                f"& '{escaped}' logout; "
+                f"& '{escaped}' login; "
+                "if ($LASTEXITCODE -eq 0) { "
+                "  Write-Host '登录完成！Gemi 将自动刷新并识别新账号…' -ForegroundColor Green; "
+                "  Start-Sleep -Seconds 2 "
+                "} else { "
+                "  Write-Host '登录未完成或已取消，按回车关闭窗口…' -ForegroundColor Yellow; "
+                "  Read-Host | Out-Null "
+                "}"
+            )
+            creationflags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+            try:
+                proc = subprocess.Popen(
+                    ["powershell.exe", "-NoProfile", "-Command", ps_cmd],
+                    creationflags=creationflags,
+                )
+            except Exception as exc:
+                return False, f"启动终端失败：{exc}"
+        else:
+            return False, "当前平台请手动在终端执行 agy logout && agy login"
+
+        def _wait_and_refresh() -> None:
+            try:
+                proc.wait(timeout=300)
+            except Exception:
+                return
+            self.refresh_now()
+
+        threading.Thread(target=_wait_and_refresh, name="gemini-pet-login-wait", daemon=True).start()
+        return True, "已打开官方登录终端，请在浏览器中完成切号～"
+
+    @staticmethod
+    def _weekly_reset_ts(buckets: List[QuotaBucket]) -> Optional[float]:
+        for b in buckets:
+            if b.id == "gemini-weekly" and b.reset_ts is not None:
+                return b.reset_ts
+        return None
+
+    def _auto_detect_account_locked(self, buckets: List[QuotaBucket], now: float) -> Optional[str]:
+        """Detect account switch from the gemini-weekly reset_time fingerprint.
+
+        Returns the new active label if switched automatically, else None.
+        """
+        new_w = self._weekly_reset_ts(buckets)
+        if new_w is None:
+            return None
+
+        active_snap = self._accounts.get(self._active_label)
+        active_w = self._weekly_reset_ts(active_snap.buckets) if active_snap else None
+
+        # Same weekly reset anchor (±15 min) -> definitely same account
+        if active_w is not None and abs(new_w - active_w) <= 900.0:
+            return None
+
+        # 1. Exact match against any OTHER saved account's weekly reset anchor
+        for lbl, snap in self._accounts.items():
+            if lbl == self._active_label:
+                continue
+            ow = self._weekly_reset_ts(snap.buckets)
+            if ow is not None and abs(new_w - ow) <= 900.0:
+                self._active_label = lbl
+                return lbl
+
+        # 2. Weekly anchor shifted by > 1h BEFORE the active account's week expired
+        #    -> user switched to a different account whose snapshot isn't saved yet
+        if active_w is not None and abs(new_w - active_w) > 3600.0 and now < active_w - 600.0:
+            other_lbl = DEFAULT_ACCOUNTS[1] if self._active_label == DEFAULT_ACCOUNTS[0] else DEFAULT_ACCOUNTS[0]
+            if other_lbl not in self._accounts:
+                self._active_label = other_lbl
+                return other_lbl
+            # If both slots already exist with different anchors, keep active overwritten safely
+            # unless the other slot's snapshot is much older and already expired
+            other_w = self._weekly_reset_ts(self._accounts[other_lbl].buckets)
+            if other_w is not None and now >= other_w:
+                self._active_label = other_lbl
+                return other_lbl
+
+        return None
+
     def get_view(self) -> dict:
         with self._lock:
             other_label = DEFAULT_ACCOUNTS[1] if self._active_label == DEFAULT_ACCOUNTS[0] else DEFAULT_ACCOUNTS[0]
@@ -332,7 +428,9 @@ class QuotaMonitor:
                 raise RuntimeError("返回数据为空")
 
             now = time.time()
+            auto_switched_to: Optional[str] = None
             with self._lock:
+                auto_switched_to = self._auto_detect_account_locked(buckets, now)
                 prev_snap = self._accounts.get(self._active_label)
                 self._accounts[self._active_label] = AccountSnapshot(
                     label=self._active_label,
@@ -343,6 +441,9 @@ class QuotaMonitor:
                 self._last_error = ""
                 self._save_state()
                 active_lbl = self._active_label
+
+            if auto_switched_to and self._on_alert and self._enabled_alerts:
+                self._on_alert("idle", "已自动识别切号", f"当前已切换为【{auto_switched_to}】额度视图～")
 
             self._evaluate_active_alerts(active_lbl, prev_snap, buckets, now)
             self._check_inactive_reset_alerts(now)

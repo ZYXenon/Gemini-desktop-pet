@@ -195,7 +195,7 @@ class _QuotaBar(QWidget):
         self._percent = 100
         self._reset_text = "—"
         self._accent = QColor("#10B981")
-        self.setFixedHeight(32)
+        self.setFixedHeight(34)
 
     def set_data(self, percent: int, reset_text: str) -> None:
         self._percent = max(0, min(100, int(percent)))
@@ -216,14 +216,14 @@ class _QuotaBar(QWidget):
         top_font = QFont("Microsoft YaHei UI", 8, QFont.Weight.DemiBold)
         p.setFont(top_font)
         p.setPen(QColor("#E2E8F0"))
-        p.drawText(QRectF(0, 0, w * 0.42, 17), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, f"{self._label}  {self._percent}%")
+        p.drawText(QRectF(0, 1, w * 0.42, 18), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, f"{self._label}  {self._percent}%")
 
         right_font = QFont("Microsoft YaHei UI", 7)
         p.setFont(right_font)
         p.setPen(QColor("#94A3B8"))
-        p.drawText(QRectF(w * 0.43, 0, w * 0.57, 17), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, self._reset_text)
+        p.drawText(QRectF(w * 0.43, 1, w * 0.57, 18), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, self._reset_text)
 
-        track = QRectF(0, 21, w, 6)
+        track = QRectF(0, 23, w, 6)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(51, 65, 85, 210))
         p.drawRoundedRect(track, 3, 3)
@@ -231,7 +231,7 @@ class _QuotaBar(QWidget):
         fill_w = max(0.0, w * (self._percent / 100.0))
         if fill_w > 0:
             p.setBrush(self._accent)
-            p.drawRoundedRect(QRectF(0, 21, max(6.0, fill_w), 6), 3, 3)
+            p.drawRoundedRect(QRectF(0, 23, max(6.0, fill_w), 6), 3, 3)
 
 
 class ControlPopover(QWidget):
@@ -241,6 +241,7 @@ class ControlPopover(QWidget):
     clear_tasks = Signal()
     refresh_quota = Signal()
     switch_account = Signal()
+    switch_login = Signal()
     open_session = Signal(str, str, str)  # (session_id, title, source)
 
     def __init__(self, port: int = DEFAULT_PORT) -> None:
@@ -298,10 +299,11 @@ class ControlPopover(QWidget):
         quota_box = QWidget()
         quota_box.setStyleSheet("background: rgba(30, 41, 59, 175); border-radius: 9px;")
         q_layout = QVBoxLayout(quota_box)
-        q_layout.setContentsMargins(9, 7, 9, 8)
-        q_layout.setSpacing(4)
+        q_layout.setContentsMargins(10, 9, 10, 10)
+        q_layout.setSpacing(6)
 
         q_head = QHBoxLayout()
+        q_head.setContentsMargins(0, 0, 0, 2)
         q_title = QLabel("额度监控")
         q_title.setStyleSheet("color: #A5B4FC; font-size: 10px; font-weight: 600; background: transparent;")
         q_head.addWidget(q_title)
@@ -309,17 +311,18 @@ class ControlPopover(QWidget):
 
         self._acct_btn = QPushButton("账号 A ⇄")
         self._acct_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._acct_btn.setToolTip("切号后点击切换当前记录标签，并保留另一账号的重置倒计时")
+        self._acct_btn.setFixedHeight(22)
+        self._acct_btn.setToolTip("点击选择：切换 Antigravity 登录，或仅切换本地快照标签（平时手动切号也会自动识别）")
         self._acct_btn.setStyleSheet(
-            "QPushButton { color: #E0E7FF; background: rgba(67, 56, 202, 160);"
-            "border: none; border-radius: 6px; padding: 2px 7px; font-size: 10px; }"
-            "QPushButton:hover { background: rgba(99, 102, 241, 220); }"
+            "QPushButton { color: #E0E7FF; background: rgba(67, 56, 202, 175);"
+            "border: none; border-radius: 6px; padding: 2px 8px; font-size: 10px; }"
+            "QPushButton:hover { background: rgba(99, 102, 241, 230); }"
         )
-        self._acct_btn.clicked.connect(self.switch_account.emit)
+        self._acct_btn.clicked.connect(self._show_account_menu)
         q_head.addWidget(self._acct_btn)
 
         self._q_refresh_btn = QPushButton("↻")
-        self._q_refresh_btn.setFixedSize(20, 18)
+        self._q_refresh_btn.setFixedSize(20, 20)
         self._q_refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._q_refresh_btn.setToolTip("立即刷新额度 (agy usage --json)")
         self._q_refresh_btn.setStyleSheet(
@@ -329,6 +332,7 @@ class ControlPopover(QWidget):
         self._q_refresh_btn.clicked.connect(self.refresh_quota.emit)
         q_head.addWidget(self._q_refresh_btn)
         q_layout.addLayout(q_head)
+        q_layout.addSpacing(4)
 
         self._bar_5h = _QuotaBar("Gemini 5h")
         self._bar_weekly = _QuotaBar("Gemini 周")
@@ -381,6 +385,23 @@ class ControlPopover(QWidget):
         footer.addWidget(clear_btn)
         root.addLayout(footer)
         self.adjustSize()
+
+    def _show_account_menu(self) -> None:
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background: #181C2E; color: #F1F5F9; border: 1px solid #4338CA; border-radius: 8px; padding: 4px; }"
+            "QMenu::item { padding: 6px 14px; border-radius: 5px; font-size: 11px; }"
+            "QMenu::item:selected { background: #3730A3; color: #FFFFFF; }"
+        )
+        login_act = QAction("切换 Antigravity 登录 (打开浏览器)…", menu)
+        login_act.triggered.connect(self.switch_login.emit)
+        menu.addAction(login_act)
+
+        label_act = QAction("仅切换本地快照标签 (A ⇄ B)", menu)
+        label_act.triggered.connect(self.switch_account.emit)
+        menu.addAction(label_act)
+
+        menu.exec(self._acct_btn.mapToGlobal(QPoint(0, self._acct_btn.height() + 4)))
 
     def update_quota(self, view: dict) -> None:
         active_lbl = view.get("active_label", "账号 A")
@@ -547,6 +568,7 @@ class GeminiPetWindow(QWidget):
         self.popover.clear_tasks.connect(self._clear_all_tasks)
         self.popover.refresh_quota.connect(self._refresh_quota_now)
         self.popover.switch_account.connect(self._switch_quota_account)
+        self.popover.switch_login.connect(self._switch_antigravity_login)
         self.popover.open_session.connect(self._open_session_in_antigravity)
 
         self._init_window()
@@ -840,6 +862,21 @@ class GeminiPetWindow(QWidget):
             self.quota_monitor.switch_active_account()
             self._refresh_quota_ui()
 
+    def _switch_antigravity_login(self) -> None:
+        if self.quota_monitor is None:
+            return
+        ok, msg = self.quota_monitor.launch_official_account_switch()
+        self.popover.hide()
+        if self._show_bubbles:
+            self.bubble.show_message(
+                "idle" if ok else "error",
+                msg,
+                "切换账号",
+                0,
+                self._anchor_top_center(),
+                4500,
+            )
+
     def _open_session_in_antigravity(self, session_id: str, title: str, source: str) -> None:
         if session_id in ("quota-alert", "__demo__"):
             return
@@ -1004,6 +1041,10 @@ class GeminiPetWindow(QWidget):
             refresh_q_act = QAction("立即刷新额度", menu)
             refresh_q_act.triggered.connect(self._refresh_quota_now)
             menu.addAction(refresh_q_act)
+
+            switch_login_act = QAction("切换 Antigravity 登录…", menu)
+            switch_login_act.triggered.connect(self._switch_antigravity_login)
+            menu.addAction(switch_login_act)
 
         menu.addSeparator()
 

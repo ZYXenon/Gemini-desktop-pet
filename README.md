@@ -85,7 +85,7 @@ Maps `BeforeAgent`, `BeforeTool`, `AfterTool`, `Notification`, `AfterAgent`, and
 
 If `agy` CLI is installed, Gemi silently polls the officially documented `agy usage --json` every 3 minutes (zero tokens consumed, zero credentials read):
 - **Double-click Gemi** to see color-coded `Gemini 5h` / `Gemini Weekly` progress bars and exact reset countdowns for both the active account and the other account's saved snapshot.
-- **Dual-account tracking**: Click `账号 A ⇄` in the panel after switching accounts. Gemi stores only local labels, last percentages, and absolute UTC `reset_time` timestamps in `data/quota_accounts.json` — so even while the other account is signed out locally, Gemi notifies you the moment its reset window arrives.
+- **Dual-account tracking & auto-detection**: Gemi compares the `gemini-weekly` reset anchor to **automatically detect when you switch accounts** in Antigravity and preserve the previous account's snapshot & exact UTC `reset_time` timestamps in `data/quota_accounts.json` — so even while the other account is signed out locally, Gemi notifies you the moment its reset window arrives. You can also click `账号 A/B ⇄` in the panel to launch the official `agy logout` → `agy login` browser flow (or manually toggle the local label).
 - **Alert triggers** (toggleable via right-click → `额度与重置提醒`):
   - `5h ≤ 20%` low warning · `5h ≤ 5%` critical warning · `≤ 15 min` before reset · reset completed / other account ready.
 - **HTTP endpoint**: `GET http://127.0.0.1:47621/quota`
