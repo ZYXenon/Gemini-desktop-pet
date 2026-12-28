@@ -84,7 +84,7 @@ Maps `BeforeAgent`, `BeforeTool`, `AfterTool`, `Notification`, `AfterAgent`, and
 ## Quota Monitor & Dual-Account Reset Alerts / 额度监控与双账号倒计时
 
 If `agy` CLI is installed, Gemi silently polls the officially documented `agy usage --json` every 3 minutes (zero tokens consumed, zero credentials read):
-- **Double-click Gemi** to see color-coded `Gemini 5h` / `Gemini Weekly` progress bars, `Claude/GPT 5h` summary, and exact reset countdowns.
+- **Double-click Gemi** to see color-coded `Gemini 5h` / `Gemini Weekly` progress bars and exact reset countdowns for both the active account and the other account's saved snapshot.
 - **Dual-account tracking**: Click `账号 A ⇄` in the panel after switching accounts. Gemi stores only local labels, last percentages, and absolute UTC `reset_time` timestamps in `data/quota_accounts.json` — so even while the other account is signed out locally, Gemi notifies you the moment its reset window arrives.
 - **Alert triggers** (toggleable via right-click → `额度与重置提醒`):
   - `5h ≤ 20%` low warning · `5h ≤ 5%` critical warning · `≤ 15 min` before reset · reset completed / other account ready.

@@ -401,28 +401,32 @@ class ControlPopover(QWidget):
                 clock = format_local_clock(bw.reset_ts)
                 cd = format_countdown(bw.reset_ts)
                 self._bar_weekly.set_data(bw.percent, f"{cd} ({clock})" if clock else cd)
-            p3 = bmap.get("3p-5h")
-            if p3:
-                self._q_hint_lbl.setText(f"Claude/GPT 5h: {p3.percent}%")
-                self._q_hint_lbl.show()
-            else:
-                self._q_hint_lbl.hide()
         else:
             err = view.get("last_error") or ("正在查询额度…" if view.get("fetching") else "等待获取额度")
             self._bar_5h.set_data(0, err)
             self._bar_weekly.set_data(0, "—")
-            self._q_hint_lbl.hide()
+        self._q_hint_lbl.hide()
 
         other = view.get("other")
         if other and other.get("buckets"):
             omap = {b["id"]: QuotaBucket.from_dict(b) for b in other["buckets"]}
+            parts = []
             ob5 = omap.get("gemini-5h")
+            obw = omap.get("gemini-weekly")
             if ob5:
-                cd = format_countdown(ob5.reset_ts)
-                color = "#34D399" if cd == "已到重置时间" else "#94A3B8"
-                self._q_other_lbl.setText(
-                    f"<span style='color:{color}'>{other_lbl} 快照：5h {ob5.percent}% · {cd}</span>"
-                )
+                cd5 = format_countdown(ob5.reset_ts)
+                clk5 = format_local_clock(ob5.reset_ts)
+                col5 = "#34D399" if cd5 == "已到重置时间" else "#94A3B8"
+                tail5 = f"{cd5} ({clk5})" if clk5 and cd5 != "已到重置时间" else cd5
+                parts.append(f"<span style='color:{col5}'>5h {ob5.percent}% · {tail5}</span>")
+            if obw:
+                cdw = format_countdown(obw.reset_ts)
+                clkw = format_local_clock(obw.reset_ts)
+                colw = "#34D399" if cdw == "已到重置时间" else "#94A3B8"
+                tailw = f"{cdw} ({clkw})" if clkw and cdw != "已到重置时间" else cdw
+                parts.append(f"<span style='color:{colw}'>周 {obw.percent}% · {tailw}</span>")
+            if parts:
+                self._q_other_lbl.setText(f"<span style='color:#CBD5E1'>{other_lbl} 快照</span><br>" + "<br>".join(parts))
             else:
                 self._q_other_lbl.setText(f"{other_lbl}：已保存快照")
         else:
