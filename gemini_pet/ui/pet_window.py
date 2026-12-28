@@ -257,6 +257,10 @@ class ControlPopover(QWidget):
 
     def _build_ui(self) -> None:
         self.setFixedWidth(316)
+        self.setStyleSheet(
+            "QToolTip { color: #F8FAFC; background-color: #181C2E; "
+            "border: 1px solid #4338CA; border-radius: 6px; padding: 4px 8px; font-size: 11px; }"
+        )
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
         root.setSpacing(7)
@@ -297,7 +301,10 @@ class ControlPopover(QWidget):
 
         # --- Quota monitoring card ---
         quota_box = QWidget()
-        quota_box.setStyleSheet("background: rgba(30, 41, 59, 175); border-radius: 9px;")
+        quota_box.setObjectName("quotaBox")
+        quota_box.setStyleSheet(
+            "QWidget#quotaBox { background: rgba(30, 41, 59, 175); border-radius: 9px; }"
+        )
         q_layout = QVBoxLayout(quota_box)
         q_layout.setContentsMargins(10, 9, 10, 10)
         q_layout.setSpacing(6)

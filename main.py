@@ -43,6 +43,10 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("Gemini Desktop Pet")
+    app.setStyleSheet(
+        "QToolTip { color: #F8FAFC; background-color: #181C2E; "
+        "border: 1px solid #4338CA; border-radius: 6px; padding: 4px 8px; font-size: 11px; }"
+    )
 
     sleep_timeout = float(args.sleep_timeout if args.sleep_timeout is not None else cfg.get("sleep_timeout", 120.0))
 
