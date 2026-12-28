@@ -35,7 +35,11 @@ pip install -r requirements.txt
 python main.py
 ```
 
-On Windows, you can also double-click **`start.bat`** to launch silently without a console window.
+On Windows, you can also double-click **`start.bat`** to launch silently without a console window, or create a desktop shortcut with a custom Gemi icon:
+
+```bash
+python scripts/create_desktop_shortcut.py
+```
 
 Preview all 7 states in sequence:
 
