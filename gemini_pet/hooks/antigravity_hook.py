@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -121,59 +122,114 @@ def _friendly_tool_label(tool_name: str, args: dict | None) -> str:
     return label
 
 
-def _fetch_conversation_title(session_id: str) -> str:
-    """Query the documented local ConversationService for the real session title."""
-    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
-    token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
-    if not (addr and token and session_id and session_id != "antigravity"):
+def _load_title_cache() -> Dict[str, dict]:
+    if not TITLE_CACHE_FILE.exists():
+        return {}
+    try:
+        loaded = json.loads(TITLE_CACHE_FILE.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_title_cache(cache: Dict[str, dict]) -> None:
+    try:
+        if len(cache) > 80:
+            oldest = sorted(cache.items(), key=lambda kv: float(kv[1].get("ts", 0)))[:30]
+            for k, _ in oldest:
+                cache.pop(k, None)
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        TITLE_CACHE_FILE.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _extract_title_from_transcript(transcript_path: str) -> str:
+    """Derive a clean readable name from the first USER_INPUT line of transcriptPath."""
+    if not transcript_path:
+        return ""
+    tp = Path(transcript_path)
+    if not tp.exists():
+        return ""
+    try:
+        with tp.open("r", encoding="utf-8", errors="ignore") as f:
+            for i, line in enumerate(f):
+                if i > 12:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                if obj.get("type") != "USER_INPUT":
+                    continue
+                raw = str(obj.get("content") or "")
+                m = re.search(r"<USER_REQUEST>(.*?)</USER_REQUEST>", raw, flags=re.DOTALL)
+                text = (m.group(1) if m else raw).strip()
+                # Prefer non-URL prose when a link is followed by a question
+                no_urls = re.sub(r"https?://\S+", "", text).strip(" ,，。:：-—\n\t")
+                candidate = no_urls if len(no_urls) >= 4 else text
+                return _short(candidate, 28)
+    except Exception:
+        return ""
+    return ""
+
+
+def _fetch_conversation_title(session_id: str, transcript_path: str = "") -> str:
+    """Resolve the human-readable conversation name via official API, cache, or transcript."""
+    if not session_id or session_id == "antigravity":
         return ""
 
     now = time.time()
-    cache: Dict[str, dict] = {}
-    if TITLE_CACHE_FILE.exists():
-        try:
-            loaded = json.loads(TITLE_CACHE_FILE.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                cache = loaded
-        except Exception:
-            cache = {}
-
+    cache = _load_title_cache()
     entry = cache.get(session_id)
-    if isinstance(entry, dict) and now - float(entry.get("ts", 0)) < TITLE_CACHE_TTL_SECONDS:
-        return str(entry.get("title") or "")
+    cached_title = str(entry.get("title") or "") if isinstance(entry, dict) else ""
+    cached_source = str(entry.get("source") or "api") if isinstance(entry, dict) else ""
+    cache_fresh = isinstance(entry, dict) and (now - float(entry.get("ts", 0)) < TITLE_CACHE_TTL_SECONDS)
 
-    try:
-        req = urllib.request.Request(
-            f"http://{addr}/product.v1.ConversationService/GetConversation",
-            data=json.dumps({"conversationId": session_id}).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Connect-Protocol-Version": "1",
-                "x-antigravity-csrf-token": token,
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=0.22) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        ann = data.get("annotations") if isinstance(data.get("annotations"), dict) else {}
-        st = data.get("state") if isinstance(data.get("state"), dict) else {}
-        title = _short(ann.get("title") or st.get("summary") or "", 36)
-        if title:
-            cache[session_id] = {"title": title, "ts": now}
-            # Keep cache compact
-            if len(cache) > 50:
-                oldest = sorted(cache.items(), key=lambda kv: float(kv[1].get("ts", 0)))[:20]
-                for k, _ in oldest:
-                    cache.pop(k, None)
-            DATA_DIR.mkdir(parents=True, exist_ok=True)
-            TITLE_CACHE_FILE.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
-        return title
-    except Exception:
-        return str(entry.get("title") or "") if isinstance(entry, dict) else ""
+    # 1. Try the documented ConversationService if injected by Antigravity
+    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    if addr and token and (not cache_fresh or cached_source != "api"):
+        try:
+            req = urllib.request.Request(
+                f"http://{addr}/product.v1.ConversationService/GetConversation",
+                data=json.dumps({"conversationId": session_id}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Connect-Protocol-Version": "1",
+                    "x-antigravity-csrf-token": token,
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=0.22) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            ann = data.get("annotations") if isinstance(data.get("annotations"), dict) else {}
+            st = data.get("state") if isinstance(data.get("state"), dict) else {}
+            title = _short(ann.get("title") or st.get("summary") or "", 64)
+            if title:
+                cache[session_id] = {"title": title, "ts": now, "source": "api"}
+                _save_title_cache(cache)
+                return title
+        except Exception:
+            pass
+
+    # 2. Always honor cached real titles even when hooks don't receive LS env vars
+    if cached_title:
+        return cached_title
+
+    # 3. Fallback to first USER_INPUT inside the hook-provided transcriptPath
+    from_tx = _extract_title_from_transcript(transcript_path)
+    if from_tx:
+        cache[session_id] = {"title": from_tx, "ts": now, "source": "transcript"}
+        _save_title_cache(cache)
+        return from_tx
+
+    return ""
 
 
 def _project_title(payload: Dict[str, Any], session_id: str = "") -> str:
-    real_title = _fetch_conversation_title(session_id)
+    transcript_path = str(payload.get("transcriptPath") or "")
+    real_title = _fetch_conversation_title(session_id, transcript_path)
     if real_title:
         return real_title
     ws = payload.get("workspacePaths")
