@@ -731,5 +731,5 @@ def register(ctx) -> None:
         if isinstance(win, _CalendarWindow):
             win.close()
 
-    ctx.register_menu_action("打开日程日历…", _open_calendar)
+    ctx.register_menu_action("日程日历…", _open_calendar)
     ctx.on_shutdown(_shutdown)

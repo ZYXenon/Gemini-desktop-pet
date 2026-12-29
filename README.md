@@ -127,8 +127,8 @@ Gemi separates **open-source optional plugins**, **private local extensions**, a
 | `data/extensions/<id>/` | No (`.gitignore`) | Pure local runtime data for each plugin (zero personal data in code). |
 
 ### Built-in Optional Plugins / 内置可选插件
-- **`Running & Todo`** (`plugins/daily_focus/`, enabled by default): Track multiple things you're currently doing (`Running`) alongside a daily checklist with optional `HH:MM` bubble reminders (e.g., `15:30 开组会`), plus drag-and-drop reordering & cross-list conversion (`Running ⇄ Todo`), a low-key **`Ideas 存钱罐`** corner jar (right-click → `打开 Ideas 存钱罐…`, or drag cards onto the bottom bar) with random pick & one-click promote (`→R` / `→T`), a compact `▶ Running` strip on the Overview tab, and live AI background task status. Unchecked items carry over across days cleanly.
-- **`日程日历`** (`plugins/schedule/`, enabled by default): Standalone dark-glass month calendar window (right-click → `打开日程日历…`) with color tags (`日常 / 重要 / 会议 / DDL`), time-range parsing (`15:30-16:30 组会`), upcoming event strip, and `HH:MM` bubble reminders.
+- **`Running & Todo`** (`plugins/daily_focus/`, enabled by default): Track multiple things you're currently doing (`Running`) alongside a daily checklist with optional `HH:MM` bubble reminders (e.g., `15:30 开组会`), plus drag-and-drop reordering & cross-list conversion (`Running ⇄ Todo`), a low-key **`Ideas 存钱罐`** corner jar (right-click → `Ideas 存钱罐…`, or drag cards onto the bottom bar) with random pick & one-click promote (`→R` / `→T`), a compact `▶ Running` strip on the Overview tab, and live AI background task status. Unchecked items carry over across days cleanly.
+- **`日程日历`** (`plugins/schedule/`, enabled by default): Standalone dark-glass month calendar window (right-click → `日程日历…`) with color tags (`日常 / 重要 / 会议 / DDL`), time-range parsing (`15:30-16:30 组会`), upcoming event strip, and `HH:MM` bubble reminders.
 
 ### How to Enable / Disable Plugins / 如何开关插件
 1. **Right-click Gemi** → **`插件管理`** → check or uncheck any built-in plugin, then **restart Gemi** to apply.
