@@ -8,7 +8,7 @@ import os
 import time
 from typing import Optional
 
-from PySide6.QtCore import QPoint, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QCursor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMenu,
     QPushButton,
+    QStackedWidget,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
 
 from gemini_pet.approvals import ApprovalStore
 from gemini_pet.config import AVAILABLE_SCALES, DEFAULT_PORT, STATE_ORDER, STATES
+from gemini_pet.extensions import ExtensionManager
 from gemini_pet.quota import QuotaBucket, QuotaMonitor, format_countdown, format_local_clock
 from gemini_pet.sprite_engine import SpriteEngine, draw_four_point_star
 from gemini_pet.state import PetStateStore, ResolvedState, TaskStatus, save_user_config
@@ -291,8 +293,24 @@ class _QuotaBar(QWidget):
             p.drawRoundedRect(QRectF(0, 23, max(6.0, fill_w), 6), 3, 3)
 
 
+class _AutoHeightStack(QStackedWidget):
+    """QStackedWidget whose sizeHint tracks only the active page's height."""
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        cur = self.currentWidget()
+        if cur is not None:
+            return cur.sizeHint()
+        return super().sizeHint()
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        cur = self.currentWidget()
+        if cur is not None:
+            return cur.minimumSizeHint()
+        return super().minimumSizeHint()
+
+
 class ControlPopover(QWidget):
-    """Compact dark popover toggled by double-clicking the pet (tasks + quota + state preview)."""
+    """Compact dark popover toggled by double-clicking the pet (tasks + quota + state preview + optional extensions)."""
 
     preview_state = Signal(str)
     clear_tasks = Signal()
@@ -300,6 +318,7 @@ class ControlPopover(QWidget):
     switch_account = Signal()
     switch_login = Signal()
     open_session = Signal(str, str, str)  # (session_id, title, source)
+    tab_changed = Signal()
 
     def __init__(self, port: int = DEFAULT_PORT) -> None:
         super().__init__(None)
@@ -310,6 +329,8 @@ class ControlPopover(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._port = port
+        self._tab_ids: list[str] = ["overview"]
+        self._tab_buttons: dict[str, QPushButton] = {}
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -338,9 +359,33 @@ class ControlPopover(QWidget):
         header.addWidget(close_btn)
         root.addLayout(header)
 
+        # Compact tab bar (hidden when no local extensions register tabs)
+        self._tab_bar = QWidget()
+        self._tab_bar_layout = QHBoxLayout(self._tab_bar)
+        self._tab_bar_layout.setContentsMargins(0, 0, 0, 2)
+        self._tab_bar_layout.setSpacing(5)
+        self._tab_bar.hide()
+        root.addWidget(self._tab_bar)
+
+        self._stack = _AutoHeightStack()
+        root.addWidget(self._stack)
+
+        # --- Overview page (index 0) ---
+        overview_page = QWidget()
+        ov_layout = QVBoxLayout(overview_page)
+        ov_layout.setContentsMargins(0, 0, 0, 0)
+        ov_layout.setSpacing(7)
+
         self._status_lbl = QLabel("当前状态：待机中")
         self._status_lbl.setStyleSheet("color: #C7D2FE; font-size: 11px;")
-        root.addWidget(self._status_lbl)
+        ov_layout.addWidget(self._status_lbl)
+
+        self._ext_overview_container = QWidget()
+        self._ext_overview_layout = QVBoxLayout(self._ext_overview_container)
+        self._ext_overview_layout.setContentsMargins(0, 0, 0, 0)
+        self._ext_overview_layout.setSpacing(5)
+        self._ext_overview_container.hide()
+        ov_layout.addWidget(self._ext_overview_container)
 
         self._sessions_container = QWidget()
         self._sessions_layout = QVBoxLayout(self._sessions_container)
@@ -354,7 +399,7 @@ class ControlPopover(QWidget):
             "border-radius: 8px; padding: 6px 10px; font-size: 11px;"
         )
         self._sessions_layout.addWidget(self._empty_tasks_lbl)
-        root.addWidget(self._sessions_container)
+        ov_layout.addWidget(self._sessions_container)
 
         # --- Sticky pending approvals / ask_question reminders ---
         self._alerts_container = QWidget()
@@ -363,7 +408,7 @@ class ControlPopover(QWidget):
         self._alerts_layout.setSpacing(5)
         self._alerts_container.hide()
         self._last_alerts_sig: tuple = ()
-        root.addWidget(self._alerts_container)
+        ov_layout.addWidget(self._alerts_container)
 
         # --- Quota monitoring card ---
         quota_box = QWidget()
@@ -421,11 +466,11 @@ class ControlPopover(QWidget):
         self._q_hint_lbl.setStyleSheet("color: #64748B; font-size: 9px; background: transparent;")
         self._q_hint_lbl.hide()
         q_layout.addWidget(self._q_hint_lbl)
-        root.addWidget(quota_box)
+        ov_layout.addWidget(quota_box)
 
         preview_lbl = QLabel("快速预览状态")
         preview_lbl.setStyleSheet("color: #94A3B8; font-size: 10px; margin-top: 2px;")
-        root.addWidget(preview_lbl)
+        ov_layout.addWidget(preview_lbl)
 
         grid = QGridLayout()
         grid.setSpacing(5)
@@ -441,7 +486,10 @@ class ControlPopover(QWidget):
             )
             btn.clicked.connect(lambda _=False, s=state: self.preview_state.emit(s))
             grid.addWidget(btn, idx // 4, idx % 4)
-        root.addLayout(grid)
+        ov_layout.addLayout(grid)
+
+        self._overview_page = overview_page
+        self._stack.addWidget(overview_page)
 
         footer = QHBoxLayout()
         api_lbl = QLabel(f"API: 127.0.0.1:{self._port}")
@@ -457,7 +505,65 @@ class ControlPopover(QWidget):
         clear_btn.clicked.connect(self.clear_tasks.emit)
         footer.addWidget(clear_btn)
         root.addLayout(footer)
+        self._add_tab_button("overview", "概览")
+        self._refresh_tab_styles()
         self.adjustSize()
+
+    def _add_tab_button(self, tab_id: str, title: str) -> None:
+        btn = QPushButton(title.replace("&", "&&"))
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setFixedHeight(24)
+        btn.clicked.connect(lambda _=False, tid=tab_id: self.switch_tab(tid))
+        self._tab_buttons[tab_id] = btn
+        self._tab_bar_layout.addWidget(btn, 1)
+
+    def _refresh_tab_styles(self) -> None:
+        cur_idx = self._stack.currentIndex()
+        cur_id = self._tab_ids[cur_idx] if 0 <= cur_idx < len(self._tab_ids) else "overview"
+        for tid, btn in self._tab_buttons.items():
+            if tid == cur_id:
+                btn.setStyleSheet(
+                    "QPushButton { color: #FFFFFF; background: rgba(79, 70, 229, 220);"
+                    "border: 1px solid rgba(129, 140, 248, 200); border-radius: 7px;"
+                    "padding: 2px 8px; font-size: 10px; font-weight: 600; }"
+                )
+            else:
+                btn.setStyleSheet(
+                    "QPushButton { color: #94A3B8; background: rgba(30, 41, 59, 160);"
+                    "border: 1px solid rgba(148, 163, 184, 50); border-radius: 7px;"
+                    "padding: 2px 8px; font-size: 10px; }"
+                    "QPushButton:hover { color: #E2E8F0; background: rgba(51, 65, 85, 210); }"
+                )
+
+    def add_extension_tab(self, tab_id: str, title: str, widget: QWidget) -> None:
+        self._tab_ids.append(tab_id)
+        self._stack.addWidget(widget)
+        self._add_tab_button(tab_id, title)
+        self._tab_bar.show()
+        self._refresh_tab_styles()
+        self.relayout_height()
+
+    def add_overview_widget(self, widget: QWidget) -> None:
+        self._ext_overview_layout.addWidget(widget)
+        self._ext_overview_container.show()
+        self.relayout_height()
+
+    def switch_tab(self, tab_id: str) -> None:
+        if tab_id not in self._tab_ids:
+            return
+        idx = self._tab_ids.index(tab_id)
+        self._stack.setCurrentIndex(idx)
+        self._refresh_tab_styles()
+        self.relayout_height()
+        self.tab_changed.emit()
+
+    def relayout_height(self) -> None:
+        cur = self._stack.currentWidget()
+        if cur is not None and cur.layout() is not None:
+            cur.layout().activate()
+        self._stack.updateGeometry()
+        self.layout().activate()
+        self.resize(self.width(), self.sizeHint().height())
 
     def _show_account_menu(self) -> None:
         menu = QMenu(self)
@@ -526,7 +632,7 @@ class ControlPopover(QWidget):
         else:
             self._q_other_lbl.setText(f"{other_lbl} 快照：切号后点「{active_lbl} ⇄」切换记录")
 
-        self.adjustSize()
+        self.relayout_height()
 
     @staticmethod
     def _session_display_name(t: TaskStatus) -> str:
@@ -573,8 +679,7 @@ class ControlPopover(QWidget):
             self._sessions_layout.addWidget(self._empty_tasks_lbl)
 
         self._sessions_layout.activate()
-        self.layout().activate()
-        self.resize(self.width(), self.sizeHint().height())
+        self.relayout_height()
 
     def update_alerts(self, approvals: list, questions: list) -> None:
         """Show sticky pending command approvals and ask_question body-only cards."""
@@ -595,8 +700,7 @@ class ControlPopover(QWidget):
         if not approvals and not questions:
             self._alerts_container.hide()
             self._alerts_layout.activate()
-            self.layout().activate()
-            self.resize(self.width(), self.sizeHint().height())
+            self.relayout_height()
             return
 
         for a in approvals[:3]:
@@ -643,8 +747,7 @@ class ControlPopover(QWidget):
 
         self._alerts_container.show()
         self._alerts_layout.activate()
-        self.layout().activate()
-        self.resize(self.width(), self.sizeHint().height())
+        self.relayout_height()
 
     def position_near(self, anchor_rect) -> None:
         screen = QApplication.screenAt(anchor_rect.center()) or QApplication.primaryScreen()
@@ -677,6 +780,7 @@ class GeminiPetWindow(QWidget):
     quota_updated_signal = Signal()
     quota_alert_signal = Signal(str, str, str)
     approval_changed_signal = Signal()
+    ext_notify_signal = Signal(str, str, str, object, bool, str)
 
     def __init__(
         self,
@@ -685,6 +789,7 @@ class GeminiPetWindow(QWidget):
         port: int = DEFAULT_PORT,
         quota_monitor: Optional[QuotaMonitor] = None,
         approval_store: Optional[ApprovalStore] = None,
+        extension_manager: Optional[ExtensionManager] = None,
     ) -> None:
         super().__init__(None)
         self.store = store
@@ -692,6 +797,8 @@ class GeminiPetWindow(QWidget):
         self.port = port
         self.quota_monitor = quota_monitor
         self.approval_store = approval_store
+        self.extension_manager = extension_manager
+        self._last_ext_state_sig: tuple = ()
         self._scale = float(user_config.get("scale", 1.0))
         self._always_on_top = bool(user_config.get("always_on_top", True))
         self._show_bubbles = bool(user_config.get("show_bubbles", True))
@@ -723,6 +830,7 @@ class GeminiPetWindow(QWidget):
         self.popover.switch_account.connect(self._switch_quota_account)
         self.popover.switch_login.connect(self._switch_antigravity_login)
         self.popover.open_session.connect(self._open_session_in_antigravity)
+        self.popover.tab_changed.connect(lambda: self.popover.position_near(self.frameGeometry()))
 
         self._init_window()
         self._init_tray()
@@ -732,6 +840,14 @@ class GeminiPetWindow(QWidget):
         self.quota_updated_signal.connect(self._refresh_quota_ui)
         self.quota_alert_signal.connect(self._on_quota_alert)
         self.approval_changed_signal.connect(self._refresh_approvals_ui)
+        self.ext_notify_signal.connect(self._on_ext_notify)
+
+        if self.extension_manager is not None:
+            self.extension_manager.bind_ui(
+                notify_cb=self.ext_notify_signal.emit,
+                open_panel_cb=self._open_popover_tab,
+            )
+            self._mount_extensions()
 
         self._anim_timer = QTimer(self)
         self._anim_timer.timeout.connect(self._on_frame)
@@ -861,6 +977,71 @@ class GeminiPetWindow(QWidget):
             self.bubble.hide()
 
         self._tray.setToolTip(f"Gemi · {meta.label}" + (f" ({len(resolved.active_tasks)} 任务)" if resolved.active_tasks else ""))
+        if self.extension_manager is not None:
+            ext_sig = (
+                resolved.state,
+                tuple((t.session_id, t.state, t.title) for t in resolved.active_tasks),
+            )
+            if ext_sig != self._last_ext_state_sig:
+                self._last_ext_state_sig = ext_sig
+                self.extension_manager.notify_state_change()
+
+    def _mount_extensions(self) -> None:
+        if self.extension_manager is None:
+            return
+        for ov in self.extension_manager.overview_widgets:
+            try:
+                w = ov.factory()
+                if isinstance(w, QWidget):
+                    self.popover.add_overview_widget(w)
+            except Exception as exc:
+                print(f"[gemini-pet:ext] overview widget error in '{ov.ext_id}': {exc}")
+        for tab in self.extension_manager.panel_tabs:
+            try:
+                w = tab.factory()
+                if isinstance(w, QWidget):
+                    self.popover.add_extension_tab(tab.tab_id, tab.title, w)
+            except Exception as exc:
+                print(f"[gemini-pet:ext] panel tab error in '{tab.ext_id}': {exc}")
+
+    def _on_ext_notify(
+        self,
+        state: str,
+        title: str,
+        message: str,
+        ttl: object,
+        show_bubble: bool,
+        session_id: str,
+    ) -> None:
+        ttl_val = float(ttl) if isinstance(ttl, (int, float)) else None
+        self.store.update(
+            state=state,
+            title=title,
+            message=message,
+            session_id=session_id,
+            source="ext",
+            ttl=ttl_val,
+            show_bubble=show_bubble,
+        )
+        self._sync_state()
+
+    def _open_popover_tab(self, tab_id: Optional[str] = None) -> None:
+        self.bubble.hide()
+        self.popover.update_status(self._current_resolved)
+        self._refresh_quota_ui()
+        if self.approval_store is not None:
+            self.popover.update_alerts(
+                self.approval_store.get_sticky_approvals(),
+                self.approval_store.get_questions(),
+            )
+        if tab_id:
+            self.popover.switch_tab(tab_id)
+        else:
+            self.popover.relayout_height()
+        self.popover.position_near(self.frameGeometry())
+        self.popover.show()
+        self.popover.raise_()
+        self.popover.activateWindow()
 
     def _on_frame(self) -> None:
         now = time.perf_counter()
@@ -1321,6 +1502,14 @@ class GeminiPetWindow(QWidget):
             clear_trust_act.setEnabled(trusted_cnt > 0)
             clear_trust_act.triggered.connect(self._clear_trusted_sessions)
             menu.addAction(clear_trust_act)
+
+        if self.extension_manager is not None and self.extension_manager.menu_actions:
+            menu.addSeparator()
+            target_menu = menu if len(self.extension_manager.menu_actions) <= 2 else menu.addMenu("扩展功能")
+            for spec in self.extension_manager.menu_actions:
+                act = QAction(spec.label, target_menu)
+                act.triggered.connect(lambda _=False, cb=spec.callback: cb())
+                target_menu.addAction(act)
 
         menu.addSeparator()
 

@@ -116,6 +116,16 @@ Or simply write JSON to `data/status.json` (`{"state":"waiting","title":"Script"
 
 ---
 
+## Local Extensions / 本地个人扩展
+
+Want personal features (daily todos, sports score tickers, custom reminders) without polluting the open-source repo or juggling Git branches? Gemi automatically loads local extensions from the gitignored **`extensions/`** directory:
+
+- Put `extensions/<your_ext>/extension.py` (or `extensions/<your_ext>.py`) with a `register(ctx)` entry point.
+- Available hooks on `ctx`: `data_dir` (auto-created under `data/extensions/<id>/`), `notify(...)`, `get_active_tasks()`, `register_panel_tab(...)`, `register_overview_widget(...)`, `register_menu_action(...)`, `open_panel(...)`, `on_state_change(...)`, and `on_shutdown(...)`.
+- See [`examples/extension_example.py`](examples/extension_example.py) for a minimal template. When no local extensions are installed, the status panel stays completely unchanged.
+
+---
+
 ## Make Your Own Animated Pet / 制作专属角色动画
 
 1. Prepare a `#00FF00` green-screen `.mp4` clip (tip: use Image-to-Video with **first frame = last frame** for a seamless loop, fixed camera, no shadow/text).
@@ -143,6 +153,7 @@ gemini-pet/
 │   └── quota-panel.png       # Status panel & quota monitor screenshot
 ├── gemini_pet/
 │   ├── config.py             # States, priorities, theme colors & paths
+│   ├── extensions.py         # Local gitignored `extensions/` plugin loader
 │   ├── approvals.py          # Pending command approvals & ask_question store
 │   ├── quota.py              # Official `agy usage --json` monitor & alerts
 │   ├── state.py              # Multi-session priority state store
@@ -155,6 +166,8 @@ gemini-pet/
 │       ├── approval_card.py  # Floating 60s command approval card
 │       ├── bubble.py         # Frosted floating status speech bubble
 │       └── pet_window.py     # Frameless transparent window, popover & tray
+├── examples/
+│   └── extension_example.py  # Minimal template for local extensions
 ├── scripts/
 │   ├── build_video_sprites.py
 │   ├── build_sprites.py

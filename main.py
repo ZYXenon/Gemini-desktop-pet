@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from gemini_pet.approvals import ApprovalStore  # noqa: E402
 from gemini_pet.config import DEFAULT_HOST, DEFAULT_PORT  # noqa: E402
+from gemini_pet.extensions import ExtensionManager  # noqa: E402
 from gemini_pet.quota import QuotaMonitor  # noqa: E402
 from gemini_pet.server import PetControlServer  # noqa: E402
 from gemini_pet.state import PetStateStore, load_user_config  # noqa: E402
@@ -57,12 +58,15 @@ def main() -> int:
         enabled=bool(cfg.get("quick_approval", True)),
         trusted_sessions=cfg.get("trusted_sessions") if isinstance(cfg.get("trusted_sessions"), list) else None,
     )
+    extension_manager = ExtensionManager(store=store)
+    extension_manager.discover_and_load()
     window = GeminiPetWindow(
         store=store,
         user_config=cfg,
         port=port,
         quota_monitor=quota_monitor,
         approval_store=approval_store,
+        extension_manager=extension_manager,
     )
 
     quota_monitor._on_update = window.quota_updated_signal.emit
@@ -84,6 +88,7 @@ def main() -> int:
 
     window.show()
     exit_code = app.exec()
+    extension_manager.shutdown()
     quota_monitor.stop()
     server.stop()
     return exit_code
