@@ -1373,19 +1373,12 @@ def register(ctx) -> None:
         if isinstance(panel, _RunningTodoPanel):
             panel.refresh_ai_status()
 
-    def _open_running() -> None:
+    def _open_running_todo() -> None:
         ctx.open_panel(TAB_ID)
         panel = holder.get("panel")
         if isinstance(panel, _RunningTodoPanel):
             panel.refresh_all()
             panel.running_input.setFocus()
-
-    def _open_todo() -> None:
-        ctx.open_panel(TAB_ID)
-        panel = holder.get("panel")
-        if isinstance(panel, _RunningTodoPanel):
-            panel.refresh_all()
-            panel.todo_input.setFocus()
 
     def _shutdown() -> None:
         t = holder.get("timer")
@@ -1397,8 +1390,7 @@ def register(ctx) -> None:
 
     ctx.register_overview_widget(build_badge)
     ctx.register_panel_tab("Running & Todo", build_panel, tab_id=TAB_ID)
-    ctx.register_menu_action("添加 Running", _open_running)
-    ctx.register_menu_action("Todo", _open_todo)
+    ctx.register_menu_action("Running&Todo", _open_running_todo)
     ctx.register_menu_action("Ideas 存钱罐", _open_ideas)
     ctx.on_state_change(_on_state_change)
     ctx.on_shutdown(_shutdown)

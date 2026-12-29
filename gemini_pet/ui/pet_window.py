@@ -1539,7 +1539,7 @@ class GeminiPetWindow(QWidget):
                 menu.addSeparator()
                 pm_menu = menu.addMenu("插件管理")
                 for meta in builtin_list:
-                    act = QAction(meta.name, pm_menu)
+                    act = QAction(meta.name.replace("&", "&&"), pm_menu)
                     act.setCheckable(True)
                     act.setChecked(meta.enabled)
                     if meta.description:
@@ -1553,7 +1553,7 @@ class GeminiPetWindow(QWidget):
                 menu.addSeparator()
                 target_menu = menu if len(self.extension_manager.menu_actions) <= 4 else menu.addMenu("扩展功能")
                 for spec in self.extension_manager.menu_actions:
-                    act = QAction(spec.label, target_menu)
+                    act = QAction(spec.label.replace("&", "&&"), target_menu)
                     act.triggered.connect(lambda _=False, cb=spec.callback: cb())
                     target_menu.addAction(act)
 
