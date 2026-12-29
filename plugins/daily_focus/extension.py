@@ -1397,7 +1397,7 @@ def register(ctx) -> None:
 
     ctx.register_overview_widget(build_badge)
     ctx.register_panel_tab("Running & Todo", build_panel, tab_id=TAB_ID)
-    ctx.register_menu_action("添加 Running…", _open_running)
+    ctx.register_menu_action("添加 Running", _open_running)
     ctx.register_menu_action("Todo", _open_todo)
     ctx.register_menu_action("Ideas 存钱罐", _open_ideas)
     ctx.on_state_change(_on_state_change)
