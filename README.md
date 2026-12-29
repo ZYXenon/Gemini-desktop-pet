@@ -116,13 +116,45 @@ Or simply write JSON to `data/status.json` (`{"state":"waiting","title":"Script"
 
 ---
 
-## Local Extensions / 本地个人扩展
+## Plugins & Local Extensions / 插件与本地扩展
 
-Want personal features (daily todos, sports score tickers, custom reminders) without polluting the open-source repo or juggling Git branches? Gemi automatically loads local extensions from the gitignored **`extensions/`** directory:
+Gemi separates **open-source optional plugins**, **private local extensions**, and **user data** cleanly:
 
-- Put `extensions/<your_ext>/extension.py` (or `extensions/<your_ext>.py`) with a `register(ctx)` entry point.
-- Available hooks on `ctx`: `data_dir` (auto-created under `data/extensions/<id>/`), `notify(...)`, `get_active_tasks()`, `register_panel_tab(...)`, `register_overview_widget(...)`, `register_menu_action(...)`, `open_panel(...)`, `on_state_change(...)`, and `on_shutdown(...)`.
-- See [`examples/extension_example.py`](examples/extension_example.py) for a minimal template. When no local extensions are installed, the status panel stays completely unchanged.
+| Directory | Tracked in Git? | Purpose |
+| :--- | :---: | :--- |
+| `plugins/` | Yes | Built-in optional plugins (users toggle each one on/off freely). |
+| `extensions/` | No (`.gitignore`) | Your own private extensions (always auto-loaded locally). |
+| `data/extensions/<id>/` | No (`.gitignore`) | Pure local runtime data for each plugin (zero personal data in code). |
+
+### Built-in Optional Plugins / 内置可选插件
+- **`Running & Todo`** (`plugins/daily_focus/`, enabled by default): Track multiple things you're currently doing (`Running`) alongside a daily checklist with optional `HH:MM` bubble reminders (e.g., `15:30 开组会`), plus a compact `▶ Running` strip on the Overview tab and live AI background task status. Unchecked items carry over across days cleanly.
+
+### How to Enable / Disable Plugins / 如何开关插件
+1. **Right-click Gemi** → **`插件管理`** → check or uncheck any built-in plugin, then **restart Gemi** to apply.
+2. *(Alternative)* Edit `"plugins"` in `data/user_config.json` (gitignored):
+   ```json
+   {
+     "plugins": {
+       "daily_focus": false
+     }
+   }
+   ```
+   *(Disabled plugins are skipped via AST metadata scan and are never imported or executed.)*
+
+### How to Add Your Own Plugin / 如何自己添加插件
+1. Copy [`examples/extension_example.py`](examples/extension_example.py) to:
+   - **`extensions/<your_id>/extension.py`** (or `extensions/<your_id>.py`) for private local use — automatically ignored by Git.
+   - **`plugins/<your_id>/extension.py`** if you want to share it as an optional toggleable plugin (optionally add `PLUGIN_NAME`, `PLUGIN_DESC`, and `DEFAULT_ENABLED = True/False` at the top).
+2. Implement a `register(ctx)` function. Available hooks on `ctx`:
+   - `ctx.data_dir`: local directory under `data/extensions/<id>/` (auto-created)
+   - `ctx.notify(state, title, message, ttl=..., show_bubble=True)`
+   - `ctx.get_active_tasks()`
+   - `ctx.register_panel_tab(title, widget_factory, tab_id=...)`
+   - `ctx.register_overview_widget(widget_factory)`
+   - `ctx.register_menu_action(label, callback)`
+   - `ctx.open_panel(tab_id=...)`
+   - `ctx.on_state_change(callback)` / `ctx.on_shutdown(callback)`
+3. Restart Gemi — errors inside any plugin are isolated and logged to stderr so Gemi never crashes.
 
 ---
 
@@ -153,7 +185,7 @@ gemini-pet/
 │   └── quota-panel.png       # Status panel & quota monitor screenshot
 ├── gemini_pet/
 │   ├── config.py             # States, priorities, theme colors & paths
-│   ├── extensions.py         # Local gitignored `extensions/` plugin loader
+│   ├── extensions.py         # Toggleable `plugins/` + local `extensions/` loader
 │   ├── approvals.py          # Pending command approvals & ask_question store
 │   ├── quota.py              # Official `agy usage --json` monitor & alerts
 │   ├── state.py              # Multi-session priority state store
@@ -166,8 +198,11 @@ gemini-pet/
 │       ├── approval_card.py  # Floating 60s command approval card
 │       ├── bubble.py         # Frosted floating status speech bubble
 │       └── pet_window.py     # Frameless transparent window, popover & tray
+├── plugins/
+│   └── daily_focus/
+│       └── extension.py    # Built-in optional Running & Todo plugin
 ├── examples/
-│   └── extension_example.py  # Minimal template for local extensions
+│   └── extension_example.py  # Minimal template for custom plugins
 ├── scripts/
 │   ├── build_video_sprites.py
 │   ├── build_sprites.py

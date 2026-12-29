@@ -1278,6 +1278,27 @@ class GeminiPetWindow(QWidget):
                 "idle", "已清空免审会话名单", "Gemi", 0, self._anchor_top_center(), 2500
             )
 
+    def _toggle_builtin_plugin(self, plugin_id: str, plugin_name: str, checked: bool) -> None:
+        if self.extension_manager is None:
+            return
+        new_cfg = self.extension_manager.set_plugin_enabled(plugin_id, checked)
+        for m in self.extension_manager.builtin_plugins:
+            if m.plugin_id == plugin_id:
+                m.enabled = bool(checked)
+                break
+        self.user_config["plugins"] = new_cfg
+        save_user_config(self.user_config)
+        action_txt = "已开启" if checked else "已关闭"
+        if self._show_bubbles:
+            self.bubble.show_message(
+                "idle",
+                f"{action_txt}「{plugin_name}」，重启 Gemi 后生效～",
+                "插件管理",
+                0,
+                self._anchor_top_center(),
+                3600,
+            )
+
     def _toggle_quick_approval(self, checked: bool) -> None:
         self._quick_approval = checked
         self.user_config["quick_approval"] = checked
@@ -1503,13 +1524,29 @@ class GeminiPetWindow(QWidget):
             clear_trust_act.triggered.connect(self._clear_trusted_sessions)
             menu.addAction(clear_trust_act)
 
-        if self.extension_manager is not None and self.extension_manager.menu_actions:
-            menu.addSeparator()
-            target_menu = menu if len(self.extension_manager.menu_actions) <= 2 else menu.addMenu("扩展功能")
-            for spec in self.extension_manager.menu_actions:
-                act = QAction(spec.label, target_menu)
-                act.triggered.connect(lambda _=False, cb=spec.callback: cb())
-                target_menu.addAction(act)
+        if self.extension_manager is not None:
+            builtin_list = self.extension_manager.list_builtin_plugins()
+            if builtin_list:
+                menu.addSeparator()
+                pm_menu = menu.addMenu("插件管理")
+                for meta in builtin_list:
+                    act = QAction(meta.name, pm_menu)
+                    act.setCheckable(True)
+                    act.setChecked(meta.enabled)
+                    if meta.description:
+                        act.setToolTip(meta.description)
+                    act.triggered.connect(
+                        lambda checked=False, pid=meta.plugin_id, nm=meta.name: self._toggle_builtin_plugin(pid, nm, checked)
+                    )
+                    pm_menu.addAction(act)
+
+            if self.extension_manager.menu_actions:
+                menu.addSeparator()
+                target_menu = menu if len(self.extension_manager.menu_actions) <= 2 else menu.addMenu("扩展功能")
+                for spec in self.extension_manager.menu_actions:
+                    act = QAction(spec.label, target_menu)
+                    act.triggered.connect(lambda _=False, cb=spec.callback: cb())
+                    target_menu.addAction(act)
 
         menu.addSeparator()
 

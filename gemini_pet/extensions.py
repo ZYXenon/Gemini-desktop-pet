@@ -1,27 +1,46 @@
-"""Lightweight local extension host for Gemi.
+"""Lightweight plugin & local extension host for Gemi.
 
-Auto-discovers local extensions under `<project_root>/extensions/` (gitignored
-by default so personal features never pollute the open-source `main` branch):
-  - `extensions/<name>/extension.py`
-  - `extensions/<name>.py`
+Supports two clean directories (both store user data separately under gitignored `data/extensions/<id>/`):
+  - `plugins/`    — Built-in optional plugins tracked in Git. Users toggle each
+                    plugin on/off via right-click -> 「插件管理」 (saved in
+                    `data/user_config.json` under `"plugins"`).
+  - `extensions/` — Personal/private local extensions (gitignored). Always
+                    auto-loaded when present so private scripts never touch Git.
 
-Each extension exposes `register(ctx: ExtensionContext) -> None`.
-Any load or runtime error is logged and isolated so Gemi never crashes.
+Each plugin/extension exposes `register(ctx: ExtensionContext) -> None`.
+Built-in plugins may also define module-level constants (parsed via AST so
+disabled plugins are never imported):
+  PLUGIN_NAME = "Running & Todo"
+  PLUGIN_DESC = "Short description"
+  DEFAULT_ENABLED = True
 """
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import sys
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from gemini_pet.config import DATA_DIR, PROJECT_ROOT
 from gemini_pet.state import PetStateStore
 
+PLUGINS_DIR = PROJECT_ROOT / "plugins"
 EXTENSIONS_DIR = PROJECT_ROOT / "extensions"
+
+
+@dataclass
+class PluginMeta:
+    plugin_id: str
+    path: Path
+    name: str
+    description: str
+    default_enabled: bool
+    enabled: bool
+    loaded: bool = False
 
 
 @dataclass
@@ -45,8 +64,36 @@ class MenuActionSpec:
     callback: Callable[[], None]
 
 
+def _read_plugin_meta_ast(plugin_id: str, path: Path) -> tuple[str, str, bool]:
+    """Read PLUGIN_NAME / PLUGIN_DESC / DEFAULT_ENABLED without executing module code."""
+    name = plugin_id
+    desc = ""
+    default_enabled = True
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in tree.body:
+            if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+                continue
+            target = node.targets[0]
+            if not isinstance(target, ast.Name):
+                continue
+            try:
+                val = ast.literal_eval(node.value)
+            except Exception:
+                continue
+            if target.id == "PLUGIN_NAME" and isinstance(val, str) and val.strip():
+                name = val.strip()
+            elif target.id == "PLUGIN_DESC" and isinstance(val, str):
+                desc = val.strip()
+            elif target.id == "DEFAULT_ENABLED" and isinstance(val, bool):
+                default_enabled = val
+    except Exception:
+        pass
+    return name, desc, default_enabled
+
+
 class ExtensionContext:
-    """Public, minimal API surface passed to each local extension's `register(ctx)`."""
+    """Public, minimal API surface passed to each plugin's `register(ctx)`."""
 
     def __init__(self, ext_id: str, manager: "ExtensionManager") -> None:
         self.ext_id = ext_id
@@ -133,11 +180,24 @@ class ExtensionContext:
 
 
 class ExtensionManager:
-    """Discovers, loads, and isolates local extensions under `extensions/`."""
+    """Discovers, toggles, loads, and isolates built-in `plugins/` and local `extensions/`."""
 
-    def __init__(self, store: PetStateStore, extensions_dir: Path = EXTENSIONS_DIR) -> None:
+    def __init__(
+        self,
+        store: PetStateStore,
+        extensions_dir: Path = EXTENSIONS_DIR,
+        plugins_dir: Path = PLUGINS_DIR,
+        plugin_config: Optional[Dict[str, bool]] = None,
+    ) -> None:
         self.store = store
         self.extensions_dir = Path(extensions_dir)
+        self.plugins_dir = Path(plugins_dir)
+        self._plugin_config: Dict[str, bool] = (
+            {str(k): bool(v) for k, v in plugin_config.items()}
+            if isinstance(plugin_config, dict)
+            else {}
+        )
+        self.builtin_plugins: List[PluginMeta] = []
         self.loaded_ids: List[str] = []
         self.panel_tabs: List[PanelTabSpec] = []
         self.overview_widgets: List[OverviewWidgetSpec] = []
@@ -154,6 +214,16 @@ class ExtensionManager:
     ) -> None:
         self._notify_cb = notify_cb
         self._open_panel_cb = open_panel_cb
+
+    def list_builtin_plugins(self) -> List[PluginMeta]:
+        return list(self.builtin_plugins)
+
+    def get_plugin_config(self) -> Dict[str, bool]:
+        return dict(self._plugin_config)
+
+    def set_plugin_enabled(self, plugin_id: str, enabled: bool) -> Dict[str, bool]:
+        self._plugin_config[plugin_id] = bool(enabled)
+        return dict(self._plugin_config)
 
     def _emit_notify(
         self,
@@ -178,43 +248,73 @@ class ExtensionManager:
             show_bubble=show_bubble,
         )
 
-    def discover_and_load(self) -> List[str]:
-        if not self.extensions_dir.exists() or not self.extensions_dir.is_dir():
+    @staticmethod
+    def _scan_dir(base: Path) -> List[tuple[str, Path]]:
+        if not base.exists() or not base.is_dir():
             return []
-
-        candidates: List[tuple[str, Path]] = []
-        for entry in sorted(self.extensions_dir.iterdir()):
+        found: List[tuple[str, Path]] = []
+        for entry in sorted(base.iterdir()):
             if entry.name.startswith(("_", ".")):
                 continue
             if entry.is_dir():
                 ep = entry / "extension.py"
                 if ep.is_file():
-                    candidates.append((entry.name, ep))
+                    found.append((entry.name, ep))
             elif entry.is_file() and entry.suffix == ".py":
-                candidates.append((entry.stem, entry))
+                found.append((entry.stem, entry))
+        return found
 
-        for ext_id, path in candidates:
-            self._load_one(ext_id, path)
+    def discover_and_load(self) -> List[str]:
+        self.builtin_plugins = []
+        loaded_names: set[str] = set()
+
+        # 1. Built-in optional plugins (`plugins/` — toggleable in user_config.json)
+        for pid, path in self._scan_dir(self.plugins_dir):
+            name, desc, default_en = _read_plugin_meta_ast(pid, path)
+            enabled = self._plugin_config.get(pid, default_en)
+            meta = PluginMeta(
+                plugin_id=pid,
+                path=path,
+                name=name,
+                description=desc,
+                default_enabled=default_en,
+                enabled=enabled,
+            )
+            self.builtin_plugins.append(meta)
+            if enabled:
+                if self._load_one(pid, path, prefix="gemini_pet_plugin"):
+                    meta.loaded = True
+                    loaded_names.add(pid)
+
+        # 2. Local private extensions (`extensions/` — gitignored, always loaded)
+        for ext_id, path in self._scan_dir(self.extensions_dir):
+            if ext_id in loaded_names:
+                continue
+            if self._load_one(ext_id, path, prefix="gemini_pet_ext"):
+                loaded_names.add(ext_id)
+
         return list(self.loaded_ids)
 
-    def _load_one(self, ext_id: str, path: Path) -> None:
-        mod_name = f"gemini_pet_ext_{ext_id}"
+    def _load_one(self, ext_id: str, path: Path, prefix: str = "gemini_pet_ext") -> bool:
+        mod_name = f"{prefix}_{ext_id}"
         try:
             spec = importlib.util.spec_from_file_location(mod_name, str(path))
             if spec is None or spec.loader is None:
-                return
+                return False
             module = importlib.util.module_from_spec(spec)
             sys.modules[mod_name] = module
             spec.loader.exec_module(module)
             register = getattr(module, "register", None)
             if not callable(register):
                 print(f"[gemini-pet:ext] '{ext_id}' skipped: no register(ctx) found", file=sys.stderr)
-                return
+                return False
             ctx = ExtensionContext(ext_id=ext_id, manager=self)
             register(ctx)
             self.loaded_ids.append(ext_id)
+            return True
         except Exception:
             print(f"[gemini-pet:ext] Failed to load '{ext_id}':\n{traceback.format_exc()}", file=sys.stderr)
+            return False
 
     def notify_state_change(self) -> None:
         for ext_id, cb in list(self._state_listeners):

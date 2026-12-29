@@ -58,7 +58,10 @@ def main() -> int:
         enabled=bool(cfg.get("quick_approval", True)),
         trusted_sessions=cfg.get("trusted_sessions") if isinstance(cfg.get("trusted_sessions"), list) else None,
     )
-    extension_manager = ExtensionManager(store=store)
+    extension_manager = ExtensionManager(
+        store=store,
+        plugin_config=cfg.get("plugins") if isinstance(cfg.get("plugins"), dict) else None,
+    )
     extension_manager.discover_and_load()
     window = GeminiPetWindow(
         store=store,
