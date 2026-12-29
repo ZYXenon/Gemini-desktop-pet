@@ -115,6 +115,7 @@ class _PetRequestHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "enabled": self.approval_store.is_enabled(),
+                    "trusted_sessions": self.approval_store.get_trusted_sessions(),
                     "approvals": [a.to_dict() for a in self.approval_store.get_sticky_approvals()],
                     "questions": [q.to_dict() for q in self.approval_store.get_questions()],
                 },
@@ -206,8 +207,12 @@ class _PetRequestHandler(BaseHTTPRequestHandler):
             if self.approval_store is None or not self.approval_store.is_enabled():
                 self._send_json(200, {"ok": True, "mode": "disabled"})
                 return
+            sid = str(data.get("session_id") or "antigravity")
+            if self.approval_store.is_session_trusted(sid):
+                self._send_json(200, {"ok": True, "mode": "trusted"})
+                return
             item = self.approval_store.create_approval(
-                session_id=str(data.get("session_id") or "antigravity"),
+                session_id=sid,
                 title=str(data.get("title") or "Antigravity"),
                 command=str(data.get("command") or ""),
                 summary=str(data.get("summary") or ""),
@@ -317,6 +322,7 @@ class _PetRequestHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "enabled": self.approval_store.is_enabled(),
+                    "trusted_sessions": self.approval_store.get_trusted_sessions(),
                     "approvals": [a.to_dict() for a in self.approval_store.get_sticky_approvals()],
                     "questions": [q.to_dict() for q in self.approval_store.get_questions()],
                 },
@@ -362,6 +368,7 @@ class _PetRequestHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "enabled": self.approval_store.is_enabled(),
+                    "trusted_sessions": self.approval_store.get_trusted_sessions(),
                     "approvals": [a.to_dict() for a in self.approval_store.get_sticky_approvals()],
                     "questions": [q.to_dict() for q in self.approval_store.get_questions()],
                 },

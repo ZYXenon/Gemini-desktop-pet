@@ -330,7 +330,7 @@ def _request_command_approval(
     if not created or not created.get("ok"):
         # Pet not running -> stay completely non-intrusive
         return {"decision": "allow"}
-    if created.get("mode") == "disabled":
+    if created.get("mode") in ("disabled", "trusted"):
         return {"decision": "allow"}
 
     aid = str(created.get("id") or "")

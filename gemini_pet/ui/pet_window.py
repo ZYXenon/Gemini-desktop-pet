@@ -1044,7 +1044,27 @@ class GeminiPetWindow(QWidget):
             return
         item = self.approval_store.resolve_approval(approval_id, decision)
         if item is not None:
-            if decision == "ask":
+            if decision == "trust_session":
+                self.user_config["trusted_sessions"] = self.approval_store.get_trusted_sessions()
+                save_user_config(self.user_config)
+                self.store.update(
+                    state="working",
+                    title=item.title,
+                    message="已将该会话设为免审 (Turbo)",
+                    session_id=item.session_id,
+                    source="antigravity",
+                    show_bubble=False,
+                )
+                if self._show_bubbles:
+                    self.bubble.show_message(
+                        "idle",
+                        "已将该会话加入免审名单，后续命令将直接放行～",
+                        item.title or "免审",
+                        0,
+                        self._anchor_top_center(),
+                        3200,
+                    )
+            elif decision == "ask":
                 self.store.update(
                     state="waiting",
                     title=item.title,
@@ -1065,6 +1085,17 @@ class GeminiPetWindow(QWidget):
                 )
         self._refresh_approvals_ui()
         self._sync_state()
+
+    def _clear_trusted_sessions(self) -> None:
+        if self.approval_store is None:
+            return
+        self.approval_store.clear_trusted_sessions()
+        self.user_config["trusted_sessions"] = []
+        save_user_config(self.user_config)
+        if self._show_bubbles:
+            self.bubble.show_message(
+                "idle", "已清空免审会话名单", "Gemi", 0, self._anchor_top_center(), 2500
+            )
 
     def _toggle_quick_approval(self, checked: bool) -> None:
         self._quick_approval = checked
@@ -1284,6 +1315,12 @@ class GeminiPetWindow(QWidget):
             qa_act.setChecked(self._quick_approval)
             qa_act.triggered.connect(self._toggle_quick_approval)
             menu.addAction(qa_act)
+
+            trusted_cnt = len(self.approval_store.get_trusted_sessions())
+            clear_trust_act = QAction(f"清除免审会话 ({trusted_cnt})", menu)
+            clear_trust_act.setEnabled(trusted_cnt > 0)
+            clear_trust_act.triggered.connect(self._clear_trusted_sessions)
+            menu.addAction(clear_trust_act)
 
         menu.addSeparator()
 

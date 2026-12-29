@@ -53,7 +53,10 @@ def main() -> int:
 
     store = PetStateStore(sleep_timeout=sleep_timeout)
     quota_monitor = QuotaMonitor(enabled_alerts=bool(cfg.get("quota_alerts", True)))
-    approval_store = ApprovalStore(enabled=bool(cfg.get("quick_approval", True)))
+    approval_store = ApprovalStore(
+        enabled=bool(cfg.get("quick_approval", True)),
+        trusted_sessions=cfg.get("trusted_sessions") if isinstance(cfg.get("trusted_sessions"), list) else None,
+    )
     window = GeminiPetWindow(
         store=store,
         user_config=cfg,

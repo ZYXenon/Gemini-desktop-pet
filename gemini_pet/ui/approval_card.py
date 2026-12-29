@@ -22,7 +22,7 @@ from gemini_pet.approvals import ApprovalItem
 class ApprovalCard(QWidget):
     """Floating card for `run_command` Allow / Deny / Handoff approval (60s timer)."""
 
-    decided = Signal(str, str)  # (approval_id, "allow" | "deny" | "ask")
+    decided = Signal(str, str)  # (approval_id, "allow" | "deny" | "ask" | "trust_session")
 
     def __init__(self) -> None:
         super().__init__(None)
@@ -112,6 +112,19 @@ class ApprovalCard(QWidget):
         btns.addWidget(handoff_btn, 1)
 
         root.addLayout(btns)
+
+        trust_btn = QPushButton("本会话免审（Turbo / 后续不再弹窗）")
+        trust_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        trust_btn.setToolTip("允许本次命令，并将当前会话加入免审名单，之后该会话执行命令不再弹出审批卡片")
+        trust_btn.setStyleSheet(
+            "QPushButton { color: #A5B4FC; background: rgba(49, 46, 129, 95);"
+            "border: 1px solid rgba(129, 140, 248, 85); border-radius: 7px;"
+            "padding: 4px 8px; font-size: 10px; }"
+            "QPushButton:hover { color: #E0E7FF; background: rgba(67, 56, 202, 165); }"
+        )
+        trust_btn.clicked.connect(lambda: self._emit_decision("trust_session"))
+        root.addWidget(trust_btn)
+
         self.adjustSize()
 
     @property

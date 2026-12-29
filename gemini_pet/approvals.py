@@ -6,7 +6,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 
 
 @dataclass
@@ -63,11 +63,18 @@ class QuestionItem:
 class ApprovalStore:
     """Manages interactive command approvals and ask_question prompt reminders."""
 
-    def __init__(self, enabled: bool = True) -> None:
+    def __init__(self, enabled: bool = True, trusted_sessions: Optional[Iterable[str]] = None) -> None:
         self._lock = threading.RLock()
         self._enabled = bool(enabled)
         self._approvals: Dict[str, ApprovalItem] = {}
         self._questions: Dict[str, QuestionItem] = {}
+        self._trusted_sessions: List[str] = []
+        if trusted_sessions:
+            for sid in trusted_sessions:
+                s = str(sid or "").strip()
+                if s and s not in self._trusted_sessions:
+                    self._trusted_sessions.append(s)
+            self._trusted_sessions = self._trusted_sessions[-50:]
 
     def is_enabled(self) -> bool:
         with self._lock:
@@ -76,6 +83,38 @@ class ApprovalStore:
     def set_enabled(self, enabled: bool) -> None:
         with self._lock:
             self._enabled = bool(enabled)
+
+    def is_session_trusted(self, session_id: str) -> bool:
+        s = str(session_id or "").strip()
+        if not s:
+            return False
+        with self._lock:
+            return s in self._trusted_sessions
+
+    def trust_session(self, session_id: str) -> List[str]:
+        """Mark a session as auto-allowed (Turbo) and allow any pending items for it."""
+        s = str(session_id or "").strip()
+        with self._lock:
+            if s:
+                if s in self._trusted_sessions:
+                    self._trusted_sessions.remove(s)
+                self._trusted_sessions.append(s)
+                if len(self._trusted_sessions) > 50:
+                    self._trusted_sessions = self._trusted_sessions[-50:]
+                now = time.time()
+                for it in self._approvals.values():
+                    if it.session_id == s and it.status == "pending":
+                        it.status = "allow"
+                        it.resolved_at = now
+            return list(self._trusted_sessions)
+
+    def get_trusted_sessions(self) -> List[str]:
+        with self._lock:
+            return list(self._trusted_sessions)
+
+    def clear_trusted_sessions(self) -> None:
+        with self._lock:
+            self._trusted_sessions.clear()
 
     def create_approval(
         self,
@@ -106,12 +145,16 @@ class ApprovalStore:
             return self._approvals.get(approval_id)
 
     def resolve_approval(self, approval_id: str, decision: str) -> Optional[ApprovalItem]:
-        """Set decision to 'allow', 'deny', or 'ask' (handoff keeps sticky reminder)."""
+        """Set decision to 'allow', 'deny', 'ask', or 'trust_session'."""
         with self._lock:
             item = self._approvals.get(approval_id)
             if item is None:
                 return None
-            if decision == "ask":
+            if decision == "trust_session":
+                self.trust_session(item.session_id)
+                item.status = "allow"
+                item.resolved_at = time.time()
+            elif decision == "ask":
                 item.status = "handed_off"
                 item.resolved_at = time.time()
             elif decision in ("allow", "deny"):
