@@ -1267,17 +1267,6 @@ class GeminiPetWindow(QWidget):
         self._refresh_approvals_ui()
         self._sync_state()
 
-    def _clear_trusted_sessions(self) -> None:
-        if self.approval_store is None:
-            return
-        self.approval_store.clear_trusted_sessions()
-        self.user_config["trusted_sessions"] = []
-        save_user_config(self.user_config)
-        if self._show_bubbles:
-            self.bubble.show_message(
-                "idle", "已清空免审会话名单", "Gemi", 0, self._anchor_top_center(), 2500
-            )
-
     def _toggle_builtin_plugin(self, plugin_id: str, plugin_name: str, checked: bool) -> None:
         if self.extension_manager is None:
             return
@@ -1517,12 +1506,6 @@ class GeminiPetWindow(QWidget):
             qa_act.setChecked(self._quick_approval)
             qa_act.triggered.connect(self._toggle_quick_approval)
             menu.addAction(qa_act)
-
-            trusted_cnt = len(self.approval_store.get_trusted_sessions())
-            clear_trust_act = QAction(f"清除免审会话 ({trusted_cnt})", menu)
-            clear_trust_act.setEnabled(trusted_cnt > 0)
-            clear_trust_act.triggered.connect(self._clear_trusted_sessions)
-            menu.addAction(clear_trust_act)
 
         if self.extension_manager is not None:
             builtin_list = self.extension_manager.list_builtin_plugins()
