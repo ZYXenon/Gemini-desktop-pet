@@ -537,7 +537,20 @@ class QuotaMonitor:
         ref = time.time() if now is None else now
         with self._lock:
             active_lbl = self._active_label
+            active_snap = self._accounts.get(active_lbl)
             others = [(lbl, snap) for lbl, snap in self._accounts.items() if lbl != active_lbl]
+
+        # Only remind about the other account's reset when the active account is low (< 20%)
+        if active_snap is None:
+            return
+        active_5h = active_snap.get_bucket("gemini-5h")
+        active_weekly = active_snap.get_bucket("gemini-weekly")
+        active_low = (
+            (active_5h is not None and active_5h.remaining_fraction < LOW_WARN_FRACTION)
+            or (active_weekly is not None and active_weekly.remaining_fraction < LOW_WARN_FRACTION)
+        )
+        if not active_low:
+            return
 
         for lbl, snap in others:
             for b in snap.buckets:
