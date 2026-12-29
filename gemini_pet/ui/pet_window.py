@@ -1525,7 +1525,7 @@ class GeminiPetWindow(QWidget):
 
             if self.extension_manager.menu_actions:
                 menu.addSeparator()
-                target_menu = menu if len(self.extension_manager.menu_actions) <= 2 else menu.addMenu("扩展功能")
+                target_menu = menu if len(self.extension_manager.menu_actions) <= 4 else menu.addMenu("扩展功能")
                 for spec in self.extension_manager.menu_actions:
                     act = QAction(spec.label, target_menu)
                     act.triggered.connect(lambda _=False, cb=spec.callback: cb())

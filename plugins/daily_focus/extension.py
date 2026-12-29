@@ -12,6 +12,7 @@ PLUGIN_DESC = "记录多个正在做的事 (Running) 与每日待办 / 定时提
 DEFAULT_ENABLED = True
 
 import json
+import random
 import re
 import time
 import uuid
@@ -44,6 +45,7 @@ class _FocusState:
         self.path = path
         self.running: List[dict] = []
         self.todos: List[dict] = []
+        self.ideas: List[dict] = []
         self.last_date: str = date.today().isoformat()
         self.load()
 
@@ -70,6 +72,8 @@ class _FocusState:
                     ]
             todos = raw.get("todos")
             self.todos = [t for t in todos if isinstance(t, dict)] if isinstance(todos, list) else []
+            ideas = raw.get("ideas")
+            self.ideas = [i for i in ideas if isinstance(i, dict)] if isinstance(ideas, list) else []
             self.last_date = str(raw.get("last_date") or date.today().isoformat())
         except Exception:
             pass
@@ -91,6 +95,7 @@ class _FocusState:
             payload = {
                 "running": self.running,
                 "todos": self.todos,
+                "ideas": self.ideas,
                 "last_date": self.last_date,
             }
             self.path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -149,9 +154,33 @@ class _FocusState:
     def ordered_todos(self) -> List[dict]:
         return [t for t in self.todos if not t.get("done")] + [t for t in self.todos if t.get("done")]
 
+    def add_idea(self, raw_text: str) -> Optional[dict]:
+        s = " ".join(str(raw_text or "").split())
+        if not s:
+            return None
+        item = {
+            "id": uuid.uuid4().hex[:8],
+            "text": s[:100],
+            "created_date": date.today().isoformat(),
+        }
+        self.ideas.insert(0, item)
+        self.save()
+        return item
+
+    def remove_idea(self, idea_id: str) -> None:
+        self.ideas = [i for i in self.ideas if i.get("id") != idea_id]
+        self.save()
+
+    def pick_random_idea(self, exclude_id: str = "") -> Optional[dict]:
+        if not self.ideas:
+            return None
+        pool = [i for i in self.ideas if i.get("id") != exclude_id] or self.ideas
+        return random.choice(pool)
+
     def move_item(self, src_kind: str, item_id: str, dst_kind: str, dst_index: int) -> bool:
-        """Reorder within Running/Todo or convert seamlessly across the two lists."""
-        if src_kind not in ("running", "todo") or dst_kind not in ("running", "todo"):
+        """Reorder within Running/Todo or convert seamlessly across Running, Todo, and Ideas."""
+        valid = ("running", "todo", "ideas")
+        if src_kind not in valid or dst_kind not in valid:
             return False
 
         if src_kind == "running":
@@ -159,13 +188,18 @@ class _FocusState:
             if src_idx < 0:
                 return False
             src_item = self.running.pop(src_idx)
-        else:
+        elif src_kind == "todo":
             ordered = self.ordered_todos()
             src_idx = next((i for i, it in enumerate(ordered) if it.get("id") == item_id), -1)
             if src_idx < 0:
                 return False
             src_item = ordered.pop(src_idx)
             self.todos = ordered
+        else:
+            src_idx = next((i for i, it in enumerate(self.ideas) if it.get("id") == item_id), -1)
+            if src_idx < 0:
+                return False
+            src_item = self.ideas.pop(src_idx)
 
         if dst_kind == "running":
             if src_kind == "running":
@@ -182,14 +216,27 @@ class _FocusState:
                     new_item["due_hhmm"] = str(src_item.get("due_hhmm"))
             dst_index = max(0, min(int(dst_index), len(self.running)))
             self.running.insert(dst_index, new_item)
+        elif dst_kind == "ideas":
+            if src_kind == "ideas":
+                new_item = src_item
+                if dst_index > src_idx:
+                    dst_index -= 1
+            else:
+                new_item = {
+                    "id": str(src_item.get("id") or uuid.uuid4().hex[:8]),
+                    "text": str(src_item.get("text") or "")[:100],
+                    "created_date": date.today().isoformat(),
+                }
+                if src_item.get("due_hhmm"):
+                    new_item["due_hhmm"] = str(src_item.get("due_hhmm"))
+            dst_index = max(0, min(int(dst_index), len(self.ideas)))
+            self.ideas.insert(dst_index, new_item)
         else:
             ordered = self.ordered_todos()
             if src_kind == "todo":
                 new_item = src_item
                 if dst_index > src_idx:
                     dst_index -= 1
-                # Dropping a checked item above the unchecked section unchecks it naturally;
-                # dropping an unchecked item below the unchecked section clamps nicely.
                 unchecked_cnt = sum(1 for t in ordered if not t.get("done"))
                 if new_item.get("done"):
                     if dst_index < unchecked_cnt:
@@ -486,14 +533,414 @@ class _DropZoneBox(QFrame):
         self.dropped.emit(src_kind, item_id, self.dst_kind, dst_idx)
 
 
+class _IdeaJarBar(QFrame):
+    """Subtle low-key corner piggy-bank bar at bottom of Running & Todo (accepts drops!)."""
+
+    open_clicked = Signal()
+    roll_clicked = Signal()
+    dropped = Signal(str, str)  # (src_kind, item_id)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("ideaJarBar")
+        self.setAcceptDrops(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(32)
+        self.setToolTip("点击打开 Ideas 存钱罐；也可以把 Running / Todo 卡片直接拖进来暂存")
+        self._count = 0
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 0, 6, 0)
+        lay.setSpacing(6)
+
+        self._label = QLabel("✦ Ideas 存钱罐")
+        self._label.setStyleSheet("color: #FCD34D; font-size: 11px; font-weight: 600; background: transparent; border: none;")
+        self._label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lay.addWidget(self._label)
+
+        self._count_lbl = QLabel("0")
+        self._count_lbl.setFixedHeight(18)
+        self._count_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._count_lbl.setStyleSheet(
+            "color: #FDE68A; background: rgba(180, 83, 9, 115);"
+            "border-radius: 6px; padding: 0px 6px; font-size: 10px; font-weight: 600;"
+        )
+        self._count_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lay.addWidget(self._count_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addStretch()
+
+        roll_btn = QPushButton("抽一条")
+        roll_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        roll_btn.setFixedHeight(20)
+        roll_btn.setToolTip("随机捞一个存着的想法")
+        roll_btn.setStyleSheet(
+            "QPushButton { color: #FDE68A; background: rgba(180, 83, 9, 105);"
+            "border: 1px solid rgba(251, 191, 36, 95); border-radius: 5px;"
+            "padding: 0 7px; font-size: 10px; }"
+            "QPushButton:hover { color: #FFFBEB; background: rgba(217, 119, 6, 180); }"
+        )
+        roll_btn.clicked.connect(self.roll_clicked.emit)
+        lay.addWidget(roll_btn)
+
+        self._set_drag_hover(False)
+
+    def set_count(self, n: int) -> None:
+        self._count = int(n)
+        self._count_lbl.setText(str(self._count))
+
+    def _set_drag_hover(self, active: bool) -> None:
+        if active:
+            self._label.setText("✦ 松手存入 Ideas 存钱罐")
+            self.setStyleSheet(
+                "QFrame#ideaJarBar { background: rgba(120, 53, 15, 165);"
+                "border: 1.5px dashed #FBBF24; border-radius: 8px; }"
+            )
+        else:
+            self._label.setText("✦ Ideas 存钱罐")
+            self.setStyleSheet(
+                "QFrame#ideaJarBar { background: rgba(30, 41, 59, 150);"
+                "border: 1px solid rgba(251, 191, 36, 65); border-radius: 8px; }"
+                "QFrame#ideaJarBar:hover { background: rgba(45, 38, 28, 210); border-color: rgba(251, 191, 36, 130); }"
+            )
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.open_clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        parsed = _DropZoneBox._parse_mime(event.mimeData())
+        if parsed is not None and parsed[0] in ("running", "todo"):
+            event.acceptProposedAction()
+            self._set_drag_hover(True)
+            return
+        event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        self._set_drag_hover(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        self._set_drag_hover(False)
+        parsed = _DropZoneBox._parse_mime(event.mimeData())
+        if parsed is None or parsed[0] not in ("running", "todo"):
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        self.dropped.emit(parsed[0], parsed[1])
+
+
+class _IdeasWindow(QWidget):
+    """Compact frameless floating piggy-bank popup for zero-pressure someday ideas."""
+
+    promoted = Signal()  # emitted when an idea moves to Running or Todo or count changes
+
+    def __init__(self, store: _FocusState, on_notify=None) -> None:
+        super().__init__(None)
+        self._store = store
+        self._on_notify = on_notify
+        self._picked_id = ""
+        self._drag_offset: Optional[QPoint] = None
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedWidth(316)
+        self.setStyleSheet(
+            "QToolTip { color: #F8FAFC; background-color: #181C2E; "
+            "border: 1px solid #D97706; border-radius: 6px; padding: 4px 8px; font-size: 11px; }"
+        )
+        self._build_ui()
+        self.refresh()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(8)
+
+        head = QHBoxLayout()
+        title = QLabel("✦ Ideas 存钱罐")
+        title.setStyleSheet("color: #FCD34D; font-weight: 700; font-size: 13px; background: transparent;")
+        head.addWidget(title)
+        self._count_lbl = QLabel("0")
+        self._count_lbl.setFixedHeight(18)
+        self._count_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._count_lbl.setStyleSheet(
+            "color: #FDE68A; background: rgba(180, 83, 9, 125);"
+            "border-radius: 6px; padding: 0 6px; font-size: 10px; font-weight: 600;"
+        )
+        head.addWidget(self._count_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        head.addStretch()
+        close_btn = QPushButton("×")
+        close_btn.setFixedSize(22, 22)
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setStyleSheet(
+            "QPushButton { color: #94A3B8; background: transparent; border: none; font-size: 15px; }"
+            "QPushButton:hover { color: #FFFFFF; }"
+        )
+        close_btn.clicked.connect(self.hide)
+        head.addWidget(close_btn)
+        root.addLayout(head)
+
+        sub = QLabel("不着急、不提醒，闲着没事的时候来翻一翻～")
+        sub.setStyleSheet("color: #94A3B8; font-size: 10px; background: transparent;")
+        root.addWidget(sub)
+
+        in_row = QHBoxLayout()
+        in_row.setSpacing(6)
+        self.idea_input = QLineEdit()
+        self.idea_input.setPlaceholderText("丢进一个以后再说的想法…")
+        self.idea_input.setFixedHeight(28)
+        self.idea_input.setStyleSheet(
+            "QLineEdit { color: #F8FAFC; background: rgba(15, 23, 42, 225);"
+            "border: 1px solid rgba(251, 191, 36, 95); border-radius: 6px;"
+            "padding: 2px 9px; font-size: 11px; }"
+            "QLineEdit:focus { border-color: #FBBF24; }"
+        )
+        self.idea_input.returnPressed.connect(self._add_idea)
+        in_row.addWidget(self.idea_input, 1)
+
+        add_btn = QPushButton("+")
+        add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_btn.setFixedSize(28, 28)
+        add_btn.setStyleSheet(
+            "QPushButton { color: #1E1B4B; background: #FBBF24; border: none;"
+            "border-radius: 6px; font-size: 14px; font-weight: 700; }"
+            "QPushButton:hover { background: #FCD34D; }"
+        )
+        add_btn.clicked.connect(self._add_idea)
+        in_row.addWidget(add_btn)
+        root.addLayout(in_row)
+
+        # Random pick highlight box
+        self._pick_box = QFrame()
+        self._pick_box.setObjectName("pickBox")
+        self._pick_box.setStyleSheet(
+            "QFrame#pickBox { background: rgba(120, 53, 15, 130);"
+            "border: 1px solid rgba(251, 191, 36, 175); border-radius: 8px; }"
+        )
+        p_lay = QVBoxLayout(self._pick_box)
+        p_lay.setContentsMargins(10, 8, 10, 8)
+        p_lay.setSpacing(6)
+        self._pick_lbl = QLabel("")
+        self._pick_lbl.setWordWrap(True)
+        self._pick_lbl.setStyleSheet("color: #FEF3C7; font-size: 12px; font-weight: 600; background: transparent; border: none;")
+        p_lay.addWidget(self._pick_lbl)
+        p_btns = QHBoxLayout()
+        p_btns.setSpacing(5)
+        for text, bg, hover, fn in (
+            ("→ Running", "#4F46E5", "#6366F1", lambda: self._promote(self._picked_id, "running")),
+            ("→ Todo", "#059669", "#10B981", lambda: self._promote(self._picked_id, "todo")),
+            ("换一个", "rgba(51,65,85,220)", "rgba(71,85,105,240)", self.pick_random),
+        ):
+            b = QPushButton(text)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setFixedHeight(22)
+            b.setStyleSheet(
+                f"QPushButton {{ color: #FFFFFF; background: {bg}; border: none;"
+                f"border-radius: 5px; padding: 0 8px; font-size: 10px; }}"
+                f"QPushButton:hover {{ background: {hover}; }}"
+            )
+            b.clicked.connect(fn)
+            p_btns.addWidget(b)
+        p_btns.addStretch()
+        p_lay.addLayout(p_btns)
+        self._pick_box.hide()
+        root.addWidget(self._pick_box)
+
+        roll_row = QHBoxLayout()
+        self._roll_btn = QPushButton("随机抽一条看看有啥可做")
+        self._roll_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._roll_btn.setFixedHeight(26)
+        self._roll_btn.setStyleSheet(
+            "QPushButton { color: #FDE68A; background: rgba(180, 83, 9, 95);"
+            "border: 1px solid rgba(251, 191, 36, 110); border-radius: 6px; font-size: 11px; }"
+            "QPushButton:hover { color: #FFFBEB; background: rgba(217, 119, 6, 165); }"
+        )
+        self._roll_btn.clicked.connect(self.pick_random)
+        roll_row.addWidget(self._roll_btn)
+        root.addLayout(roll_row)
+
+        self._scroll = _make_scroll_area(220)
+        self._list_widget = QWidget()
+        self._list_widget.setStyleSheet("background: transparent;")
+        self._list_layout = QVBoxLayout(self._list_widget)
+        self._list_layout.setContentsMargins(0, 0, 2, 0)
+        self._list_layout.setSpacing(5)
+        self._scroll.setWidget(self._list_widget)
+        root.addWidget(self._scroll)
+
+    def _add_idea(self) -> None:
+        txt = self.idea_input.text()
+        if not txt.strip():
+            return
+        self._store.add_idea(txt)
+        self.idea_input.clear()
+        self.refresh()
+        self.promoted.emit()
+
+    def _promote(self, idea_id: str, dst_kind: str) -> None:
+        if not idea_id:
+            return
+        if self._store.move_item("ideas", idea_id, dst_kind, 0):
+            if idea_id == self._picked_id:
+                self._picked_id = ""
+                self._pick_box.hide()
+            self.refresh()
+            self.promoted.emit()
+
+    def _delete_idea(self, idea_id: str) -> None:
+        self._store.remove_idea(idea_id)
+        if idea_id == self._picked_id:
+            self._picked_id = ""
+            self._pick_box.hide()
+        self.refresh()
+        self.promoted.emit()
+
+    def pick_random(self, notify_bubble: bool = False) -> None:
+        item = self._store.pick_random_idea(exclude_id=self._picked_id)
+        if item is None:
+            self._pick_box.hide()
+            if notify_bubble and self._on_notify is not None:
+                self._on_notify("idle", "Ideas 存钱罐", "罐子还是空的呢，先丢个想法进来吧～", 3.5)
+            return
+        self._picked_id = str(item.get("id") or "")
+        text = str(item.get("text") or "")
+        self._pick_lbl.setText(f"闲着没事？要不要试试：\n{text}")
+        self._pick_box.show()
+        self._relayout()
+        if notify_bubble and self._on_notify is not None:
+            self._on_notify("idle", "Ideas 存钱罐", f"捞到一个想法：{text}", 5.0)
+
+    def refresh(self) -> None:
+        while self._list_layout.count():
+            ch = self._list_layout.takeAt(0)
+            if ch.widget() is not None:
+                ch.widget().deleteLater()
+
+        ideas = self._store.ideas
+        self._count_lbl.setText(str(len(ideas)))
+        self._roll_btn.setEnabled(bool(ideas))
+
+        if not ideas:
+            empty = QLabel("存钱罐还是空的，有好点子随时丢进来～")
+            empty.setWordWrap(True)
+            empty.setStyleSheet("color: #64748B; font-size: 11px; padding: 8px 2px; background: transparent;")
+            self._list_layout.addWidget(empty)
+            self._scroll.setFixedHeight(40)
+            self._relayout()
+            return
+
+        for item in ideas:
+            iid = str(item.get("id") or "")
+            text = str(item.get("text") or "")
+            created = str(item.get("created_date") or "")
+            short_date = created[5:] if len(created) >= 10 else created
+
+            row = QFrame()
+            row.setStyleSheet("QFrame { background: rgba(15, 23, 42, 185); border-radius: 7px; }")
+            r_lay = QVBoxLayout(row)
+            r_lay.setContentsMargins(9, 6, 7, 6)
+            r_lay.setSpacing(4)
+
+            top = QLabel(text)
+            top.setWordWrap(True)
+            top.setStyleSheet("color: #F1F5F9; font-size: 12px; background: transparent;")
+            r_lay.addWidget(top)
+
+            bot = QHBoxLayout()
+            bot.setSpacing(5)
+            d_lbl = QLabel(short_date)
+            d_lbl.setStyleSheet("color: #64748B; font-size: 9px; background: transparent;")
+            bot.addWidget(d_lbl)
+            bot.addStretch()
+
+            for label, tip, hover, fn in (
+                ("→R", "移到 Running 开始做", "#6366F1", lambda _=False, _id=iid: self._promote(_id, "running")),
+                ("→T", "移到 Todo 待办", "#10B981", lambda _=False, _id=iid: self._promote(_id, "todo")),
+                ("×", "删除这个想法", "#F87171", lambda _=False, _id=iid: self._delete_idea(_id)),
+            ):
+                b = QPushButton(label)
+                b.setCursor(Qt.CursorShape.PointingHandCursor)
+                b.setToolTip(tip)
+                b.setFixedHeight(18)
+                b.setStyleSheet(
+                    "QPushButton { color: #94A3B8; background: rgba(30, 41, 59, 190);"
+                    "border: none; border-radius: 4px; padding: 0 6px; font-size: 10px; }"
+                    f"QPushButton:hover {{ color: #FFFFFF; background: {hover}; }}"
+                )
+                b.clicked.connect(fn)
+                bot.addWidget(b)
+            r_lay.addLayout(bot)
+            self._list_layout.addWidget(row)
+
+        self._list_layout.addStretch()
+        est_h = min(220, max(54, len(ideas) * 58 + 6))
+        self._scroll.setFixedHeight(est_h)
+        self._relayout()
+
+    def _relayout(self) -> None:
+        self.layout().activate()
+        self.resize(self.width(), self.sizeHint().height())
+
+    def show_centered_on_cursor_screen(self) -> None:
+        from PySide6.QtGui import QCursor
+
+        self.refresh()
+        cur = QCursor.pos()
+        screen = QApplication.screenAt(cur) or QApplication.primaryScreen()
+        wh = self.windowHandle()
+        if wh is not None and screen is not None and wh.screen() is not screen:
+            wh.setScreen(screen)
+        x = cur.x() - self.width() // 2
+        y = cur.y() - self.height() // 2
+        if screen is not None:
+            geo = screen.availableGeometry()
+            x = max(geo.left() + 12, min(x, geo.right() - self.width() - 12))
+            y = max(geo.top() + 12, min(y, geo.bottom() - self.height() - 12))
+        self.move(x, y)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.idea_input.setFocus()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(1, 1, self.width() - 2, self.height() - 2)
+        p.setBrush(QColor(15, 20, 36, 244))
+        p.setPen(QColor(245, 158, 11, 145))
+        p.drawRoundedRect(rect, 14, 14)
+
+
 class _RunningTodoPanel(QWidget):
     """Running (multiple active items) + Todo (daily checklist) panel inside ControlPopover."""
 
-    def __init__(self, ctx, store: _FocusState, badge: _RunningBadge) -> None:
+    def __init__(self, ctx, store: _FocusState, badge: _RunningBadge, on_open_ideas=None, on_roll_ideas=None) -> None:
         super().__init__(None)
         self._ctx = ctx
         self._store = store
         self._badge = badge
+        self._on_open_ideas = on_open_ideas
+        self._on_roll_ideas = on_roll_ideas
         self._build_ui()
         self.refresh_all()
 
@@ -617,7 +1064,24 @@ class _RunningTodoPanel(QWidget):
         t_lay.addWidget(self._todo_scroll)
 
         root.addWidget(todo_box)
+
+        # --- Humble corner Ideas jar drop-bar ---
+        self._idea_bar = _IdeaJarBar()
+        self._idea_bar.dropped.connect(self._on_item_dropped_to_ideas)
+        if self._on_open_ideas is not None:
+            self._idea_bar.open_clicked.connect(self._on_open_ideas)
+        if self._on_roll_ideas is not None:
+            self._idea_bar.roll_clicked.connect(self._on_roll_ideas)
+        root.addWidget(self._idea_bar)
         root.addStretch()
+
+    def _on_item_dropped_to_ideas(self, src_kind: str, item_id: str) -> None:
+        def _apply() -> None:
+            if self._store.move_item(src_kind, item_id, "ideas", 0):
+                self.refresh_all()
+                self._ctx.notify("idle", "Ideas 存钱罐", "已先帮你存进小罐子，闲下来再看～", ttl=2.8, show_bubble=True)
+
+        QTimer.singleShot(0, _apply)
 
     def _on_item_dropped(self, src_kind: str, item_id: str, dst_kind: str, dst_index: int) -> None:
         # Defer widget rebuild until after QDrag.exec() unwinds cleanly
@@ -653,6 +1117,7 @@ class _RunningTodoPanel(QWidget):
         self.refresh_running()
         self.refresh_ai_status()
         self.refresh_todos()
+        self._idea_bar.set_count(len(self._store.ideas))
 
     def refresh_running(self) -> None:
         while self._run_list_layout.count():
@@ -835,6 +1300,34 @@ def register(ctx) -> None:
     store = _FocusState(ctx.data_dir / "state.json")
     holder: Dict[str, object] = {}
 
+    def _ensure_ideas_window() -> _IdeasWindow:
+        win = holder.get("ideas_win")
+        if not isinstance(win, _IdeasWindow):
+            win = _IdeasWindow(
+                store=store,
+                on_notify=lambda st, title, msg, ttl: ctx.notify(
+                    state=st, title=title, message=msg, ttl=ttl, show_bubble=True, session_id="ext:ideas"
+                ),
+            )
+
+            def _sync() -> None:
+                p = holder.get("panel")
+                if isinstance(p, _RunningTodoPanel):
+                    p.refresh_all()
+
+            win.promoted.connect(_sync)
+            holder["ideas_win"] = win
+        return win
+
+    def _open_ideas() -> None:
+        win = _ensure_ideas_window()
+        win.show_centered_on_cursor_screen()
+
+    def _roll_ideas() -> None:
+        win = _ensure_ideas_window()
+        win.pick_random(notify_bubble=False)
+        win.show_centered_on_cursor_screen()
+
     def build_badge() -> QWidget:
         badge = _RunningBadge()
         badge.set_running_items(store.running)
@@ -847,7 +1340,13 @@ def register(ctx) -> None:
         if not isinstance(badge, _RunningBadge):
             badge = _RunningBadge()
             holder["badge"] = badge
-        panel = _RunningTodoPanel(ctx, store, badge)
+        panel = _RunningTodoPanel(
+            ctx,
+            store,
+            badge,
+            on_open_ideas=_open_ideas,
+            on_roll_ideas=_roll_ideas,
+        )
         holder["panel"] = panel
 
         # Check due HH:MM reminders every 20 seconds
@@ -892,10 +1391,14 @@ def register(ctx) -> None:
         t = holder.get("timer")
         if isinstance(t, QTimer):
             t.stop()
+        iw = holder.get("ideas_win")
+        if isinstance(iw, _IdeasWindow):
+            iw.close()
 
     ctx.register_overview_widget(build_badge)
     ctx.register_panel_tab("Running & Todo", build_panel, tab_id=TAB_ID)
     ctx.register_menu_action("添加 Running…", _open_running)
     ctx.register_menu_action("打开 Todo", _open_todo)
+    ctx.register_menu_action("打开 Ideas 存钱罐…", _open_ideas)
     ctx.on_state_change(_on_state_change)
     ctx.on_shutdown(_shutdown)
