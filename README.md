@@ -127,7 +127,7 @@ Gemi separates **open-source optional plugins**, **private local extensions**, a
 | `data/extensions/<id>/` | No (`.gitignore`) | Pure local runtime data for each plugin (zero personal data in code). |
 
 ### Built-in Optional Plugins / 内置可选插件
-- **`Running & Todo`** (`plugins/daily_focus/`, enabled by default): Track multiple things you're currently doing (`Running`) alongside a daily checklist with optional `HH:MM` bubble reminders (e.g., `15:30 开组会`), plus a compact `▶ Running` strip on the Overview tab and live AI background task status. Unchecked items carry over across days cleanly.
+- **`Running & Todo`** (`plugins/daily_focus/`, enabled by default): Track multiple things you're currently doing (`Running`) alongside a daily checklist with optional `HH:MM` bubble reminders (e.g., `15:30 开组会`), plus drag-and-drop reordering & cross-list conversion (`Running ⇄ Todo`), a compact `▶ Running` strip on the Overview tab, and live AI background task status. Unchecked items carry over across days cleanly.
 
 ### How to Enable / Disable Plugins / 如何开关插件
 1. **Right-click Gemi** → **`插件管理`** → check or uncheck any built-in plugin, then **restart Gemi** to apply.

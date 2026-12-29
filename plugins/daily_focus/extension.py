@@ -19,8 +19,10 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QMimeData, QPoint, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QDrag, QPainter
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QFrame,
     QHBoxLayout,
@@ -34,6 +36,7 @@ from PySide6.QtWidgets import (
 
 TAB_ID = "daily_focus:main"
 _TIME_RE = re.compile(r"^\s*([01]?\d|2[0-3])[:：]([0-5]\d)\s+(.+)$")
+_MIME_TYPE = "application/x-gemi-rt-item"
 
 
 class _FocusState:
@@ -143,6 +146,74 @@ class _FocusState:
         self.todos = [t for t in self.todos if t.get("id") != todo_id]
         self.save()
 
+    def ordered_todos(self) -> List[dict]:
+        return [t for t in self.todos if not t.get("done")] + [t for t in self.todos if t.get("done")]
+
+    def move_item(self, src_kind: str, item_id: str, dst_kind: str, dst_index: int) -> bool:
+        """Reorder within Running/Todo or convert seamlessly across the two lists."""
+        if src_kind not in ("running", "todo") or dst_kind not in ("running", "todo"):
+            return False
+
+        if src_kind == "running":
+            src_idx = next((i for i, it in enumerate(self.running) if it.get("id") == item_id), -1)
+            if src_idx < 0:
+                return False
+            src_item = self.running.pop(src_idx)
+        else:
+            ordered = self.ordered_todos()
+            src_idx = next((i for i, it in enumerate(ordered) if it.get("id") == item_id), -1)
+            if src_idx < 0:
+                return False
+            src_item = ordered.pop(src_idx)
+            self.todos = ordered
+
+        if dst_kind == "running":
+            if src_kind == "running":
+                new_item = src_item
+                if dst_index > src_idx:
+                    dst_index -= 1
+            else:
+                new_item = {
+                    "id": str(src_item.get("id") or uuid.uuid4().hex[:8]),
+                    "text": str(src_item.get("text") or "")[:80],
+                    "created_at": time.time(),
+                }
+                if src_item.get("due_hhmm"):
+                    new_item["due_hhmm"] = str(src_item.get("due_hhmm"))
+            dst_index = max(0, min(int(dst_index), len(self.running)))
+            self.running.insert(dst_index, new_item)
+        else:
+            ordered = self.ordered_todos()
+            if src_kind == "todo":
+                new_item = src_item
+                if dst_index > src_idx:
+                    dst_index -= 1
+                # Dropping a checked item above the unchecked section unchecks it naturally;
+                # dropping an unchecked item below the unchecked section clamps nicely.
+                unchecked_cnt = sum(1 for t in ordered if not t.get("done"))
+                if new_item.get("done"):
+                    if dst_index < unchecked_cnt:
+                        new_item["done"] = False
+                else:
+                    dst_index = min(dst_index, unchecked_cnt)
+            else:
+                new_item = {
+                    "id": str(src_item.get("id") or uuid.uuid4().hex[:8]),
+                    "text": str(src_item.get("text") or "")[:80],
+                    "done": False,
+                    "due_hhmm": str(src_item.get("due_hhmm") or ""),
+                    "reminded_date": "",
+                    "created_date": date.today().isoformat(),
+                }
+                unchecked_cnt = sum(1 for t in ordered if not t.get("done"))
+                dst_index = min(dst_index, unchecked_cnt)
+            dst_index = max(0, min(int(dst_index), len(ordered)))
+            ordered.insert(dst_index, new_item)
+            self.todos = [t for t in ordered if not t.get("done")] + [t for t in ordered if t.get("done")]
+
+        self.save()
+        return True
+
     def due_reminders(self) -> List[dict]:
         self._rollover_if_needed()
         now = datetime.now()
@@ -223,6 +294,198 @@ def _make_scroll_area(max_h: int) -> QScrollArea:
     return sa
 
 
+class _DragGrip(QWidget):
+    """Subtle vector 6-dot drag handle (never shows missing-glyph boxes)."""
+
+    def __init__(self, color_hex: str = "#64748B", parent=None) -> None:
+        super().__init__(parent)
+        self._color = QColor(color_hex)
+        self.setFixedSize(10, 14)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(self._color)
+        for cx in (2.5, 7.5):
+            for cy in (2.5, 7.0, 11.5):
+                p.drawEllipse(QRectF(cx - 1.1, cy - 1.1, 2.2, 2.2))
+
+
+class _DraggableRow(QFrame):
+    """Draggable Running or Todo row that emits a MIME drag payload."""
+
+    def __init__(self, kind: str, item_id: str, style_css: str, parent=None) -> None:
+        super().__init__(parent)
+        self.kind = kind
+        self.item_id = item_id
+        self._press_pos: Optional[QPoint] = None
+        self.setStyleSheet(style_css)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_pos = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if (
+            self._press_pos is not None
+            and (event.buttons() & Qt.MouseButton.LeftButton)
+            and (event.position().toPoint() - self._press_pos).manhattanLength()
+            >= QApplication.startDragDistance()
+        ):
+            self._press_pos = None
+            drag = QDrag(self)
+            mime = QMimeData()
+            mime.setData(_MIME_TYPE, json.dumps({"kind": self.kind, "id": self.item_id}).encode("utf-8"))
+            drag.setMimeData(mime)
+            pm = self.grab()
+            if not pm.isNull():
+                drag.setPixmap(pm)
+                drag.setHotSpot(QPoint(min(24, pm.width() // 2), pm.height() // 2))
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            drag.exec(Qt.DropAction.MoveAction)
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._press_pos = None
+        super().mouseReleaseEvent(event)
+
+
+class _DropZoneBox(QFrame):
+    """Card container accepting drops anywhere for reordering or cross-list conversion."""
+
+    dropped = Signal(str, str, str, int)  # (src_kind, item_id, dst_kind, dst_index)
+
+    def __init__(self, obj_name: str, dst_kind: str, accent_hex: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName(obj_name)
+        self.dst_kind = dst_kind
+        self._obj_name = obj_name
+        self._accent_hex = accent_hex
+        self._list_widget: Optional[QWidget] = None
+        self._list_layout: Optional[QVBoxLayout] = None
+        self._indicator: Optional[QFrame] = None
+        self.setAcceptDrops(True)
+        self._set_highlight(False)
+
+    def bind_list(self, list_widget: QWidget, list_layout: QVBoxLayout) -> None:
+        self._list_widget = list_widget
+        self._list_layout = list_layout
+
+    def _set_highlight(self, active: bool) -> None:
+        if active:
+            self.setStyleSheet(
+                f"QFrame#{self._obj_name} {{ background: rgba(30, 41, 59, 215); "
+                f"border: 1.5px dashed {self._accent_hex}; border-radius: 9px; }}"
+            )
+        else:
+            self.setStyleSheet(
+                f"QFrame#{self._obj_name} {{ background: rgba(30, 41, 59, 185); "
+                f"border: 1px solid transparent; border-radius: 9px; }}"
+            )
+
+    def _clear_indicator(self) -> None:
+        if self._indicator is not None:
+            self._indicator.setParent(None)
+            self._indicator.deleteLater()
+            self._indicator = None
+
+    def _compute_drop_index(self, pos_in_box: QPoint) -> tuple[int, int]:
+        if self._list_widget is None or self._list_layout is None:
+            return 0, 0
+        rows: List[_DraggableRow] = []
+        for i in range(self._list_layout.count()):
+            w = self._list_layout.itemAt(i).widget()
+            if isinstance(w, _DraggableRow):
+                rows.append(w)
+        if not rows:
+            return 0, 0
+        pos_in_list = self._list_widget.mapFrom(self, pos_in_box)
+        y = pos_in_list.y()
+        for idx, row in enumerate(rows):
+            mid = row.y() + row.height() // 2
+            if y < mid:
+                return idx, idx
+        return len(rows), len(rows)
+
+    def _show_indicator(self, layout_idx: int) -> None:
+        if self._list_layout is None:
+            return
+        self._clear_indicator()
+        bar = QFrame(self._list_widget)
+        bar.setFixedHeight(2)
+        bar.setStyleSheet(f"background: {self._accent_hex}; border: none; border-radius: 1px;")
+        # Insert relative to DraggableRow positions (skipping non-row widgets carefully)
+        insert_pos = 0
+        seen_rows = 0
+        for i in range(self._list_layout.count()):
+            w = self._list_layout.itemAt(i).widget()
+            if isinstance(w, _DraggableRow):
+                if seen_rows == layout_idx:
+                    insert_pos = i
+                    break
+                seen_rows += 1
+            insert_pos = i + 1
+        # Keep above trailing stretch item
+        if insert_pos >= self._list_layout.count():
+            insert_pos = max(0, self._list_layout.count() - 1)
+        self._list_layout.insertWidget(insert_pos, bar)
+        self._indicator = bar
+
+    @staticmethod
+    def _parse_mime(mime) -> Optional[tuple[str, str]]:
+        if not mime.hasFormat(_MIME_TYPE):
+            return None
+        try:
+            data = json.loads(bytes(mime.data(_MIME_TYPE)).decode("utf-8"))
+            kind = str(data.get("kind") or "")
+            iid = str(data.get("id") or "")
+            if kind in ("running", "todo") and iid:
+                return kind, iid
+        except Exception:
+            return None
+        return None
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if self._parse_mime(event.mimeData()) is not None:
+            event.acceptProposedAction()
+            self._set_highlight(True)
+            _, lay_idx = self._compute_drop_index(event.position().toPoint())
+            self._show_indicator(lay_idx)
+            return
+        event.ignore()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        if self._parse_mime(event.mimeData()) is not None:
+            event.acceptProposedAction()
+            _, lay_idx = self._compute_drop_index(event.position().toPoint())
+            self._show_indicator(lay_idx)
+            return
+        event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        self._set_highlight(False)
+        self._clear_indicator()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        self._set_highlight(False)
+        self._clear_indicator()
+        parsed = self._parse_mime(event.mimeData())
+        if parsed is None:
+            event.ignore()
+            return
+        src_kind, item_id = parsed
+        dst_idx, _ = self._compute_drop_index(event.position().toPoint())
+        event.acceptProposedAction()
+        self.dropped.emit(src_kind, item_id, self.dst_kind, dst_idx)
+
+
 class _RunningTodoPanel(QWidget):
     """Running (multiple active items) + Todo (daily checklist) panel inside ControlPopover."""
 
@@ -240,11 +503,8 @@ class _RunningTodoPanel(QWidget):
         root.setSpacing(8)
 
         # --- Card 1: Running ---
-        run_box = QFrame()
-        run_box.setObjectName("runBox")
-        run_box.setStyleSheet(
-            "QFrame#runBox { background: rgba(30, 41, 59, 185); border-radius: 9px; }"
-        )
+        run_box = _DropZoneBox("runBox", "running", "#818CF8")
+        run_box.dropped.connect(self._on_item_dropped)
         r_lay = QVBoxLayout(run_box)
         r_lay.setContentsMargins(10, 9, 10, 9)
         r_lay.setSpacing(6)
@@ -252,11 +512,11 @@ class _RunningTodoPanel(QWidget):
 
         r_head = QHBoxLayout()
         r_title = QLabel("▶ Running")
-        r_title.setStyleSheet("color: #A5B4FC; font-size: 12px; font-weight: 700; background: transparent;")
+        r_title.setStyleSheet("color: #A5B4FC; font-size: 12px; font-weight: 700; background: transparent; border: none;")
         r_head.addWidget(r_title)
         r_head.addStretch()
         self._run_count_lbl = QLabel("0")
-        self._run_count_lbl.setStyleSheet("color: #94A3B8; font-size: 10px; background: transparent;")
+        self._run_count_lbl.setStyleSheet("color: #94A3B8; font-size: 10px; background: transparent; border: none;")
         r_head.addWidget(self._run_count_lbl)
         r_lay.addLayout(r_head)
 
@@ -293,20 +553,18 @@ class _RunningTodoPanel(QWidget):
         self._run_list_layout.setContentsMargins(0, 0, 2, 0)
         self._run_list_layout.setSpacing(5)
         self._run_scroll.setWidget(self._run_list_widget)
+        run_box.bind_list(self._run_list_widget, self._run_list_layout)
         r_lay.addWidget(self._run_scroll)
 
         self._ai_status_lbl = QLabel("")
         self._ai_status_lbl.setWordWrap(True)
-        self._ai_status_lbl.setStyleSheet("color: #94A3B8; font-size: 10px; background: transparent;")
+        self._ai_status_lbl.setStyleSheet("color: #94A3B8; font-size: 10px; background: transparent; border: none;")
         r_lay.addWidget(self._ai_status_lbl)
         root.addWidget(run_box)
 
         # --- Card 2: Todo ---
-        todo_box = QFrame()
-        todo_box.setObjectName("todoBox")
-        todo_box.setStyleSheet(
-            "QFrame#todoBox { background: rgba(30, 41, 59, 185); border-radius: 9px; }"
-        )
+        todo_box = _DropZoneBox("todoBox", "todo", "#34D399")
+        todo_box.dropped.connect(self._on_item_dropped)
         t_lay = QVBoxLayout(todo_box)
         t_lay.setContentsMargins(10, 9, 10, 9)
         t_lay.setSpacing(6)
@@ -314,11 +572,11 @@ class _RunningTodoPanel(QWidget):
 
         t_head = QHBoxLayout()
         t_title = QLabel("✓ Todo")
-        t_title.setStyleSheet("color: #6EE7B7; font-size: 12px; font-weight: 700; background: transparent;")
+        t_title.setStyleSheet("color: #6EE7B7; font-size: 12px; font-weight: 700; background: transparent; border: none;")
         t_head.addWidget(t_title)
         t_head.addStretch()
         self._todo_count_lbl = QLabel("0/0")
-        self._todo_count_lbl.setStyleSheet("color: #94A3B8; font-size: 10px; background: transparent;")
+        self._todo_count_lbl.setStyleSheet("color: #94A3B8; font-size: 10px; background: transparent; border: none;")
         t_head.addWidget(self._todo_count_lbl)
         t_lay.addLayout(t_head)
 
@@ -355,10 +613,20 @@ class _RunningTodoPanel(QWidget):
         self._todo_list_layout.setContentsMargins(0, 0, 2, 0)
         self._todo_list_layout.setSpacing(5)
         self._todo_scroll.setWidget(self._todo_list_widget)
+        todo_box.bind_list(self._todo_list_widget, self._todo_list_layout)
         t_lay.addWidget(self._todo_scroll)
 
         root.addWidget(todo_box)
         root.addStretch()
+
+    def _on_item_dropped(self, src_kind: str, item_id: str, dst_kind: str, dst_index: int) -> None:
+        # Defer widget rebuild until after QDrag.exec() unwinds cleanly
+        def _apply() -> None:
+            if self._store.move_item(src_kind, item_id, dst_kind, dst_index):
+                self.refresh_running()
+                self.refresh_todos()
+
+        QTimer.singleShot(0, _apply)
 
     def _relayout_host(self) -> None:
         win = self.window()
@@ -408,22 +676,30 @@ class _RunningTodoPanel(QWidget):
             rid = str(item.get("id") or "")
             text = str(item.get("text") or "")
 
-            row = QFrame()
-            row.setStyleSheet(
-                "QFrame { background: rgba(15, 23, 42, 185); "
-                "border: 1px solid rgba(129, 140, 248, 80); border-radius: 7px; }"
+            row = _DraggableRow(
+                kind="running",
+                item_id=rid,
+                style_css=(
+                    "QFrame { background: rgba(15, 23, 42, 185); "
+                    "border: 1px solid rgba(129, 140, 248, 80); border-radius: 7px; }"
+                ),
             )
             r_lay = QHBoxLayout(row)
-            r_lay.setContentsMargins(8, 6, 5, 6)
-            r_lay.setSpacing(7)
+            r_lay.setContentsMargins(6, 6, 5, 6)
+            r_lay.setSpacing(6)
+
+            grip = _DragGrip("#64748B")
+            r_lay.addWidget(grip, 0, Qt.AlignmentFlag.AlignVCenter)
 
             dot = QLabel("●")
             dot.setStyleSheet("color: #818CF8; font-size: 9px; background: transparent; border: none;")
-            r_lay.addWidget(dot, 0, Qt.AlignmentFlag.AlignTop)
+            dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            r_lay.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
 
             lbl = QLabel(text)
             lbl.setWordWrap(True)
             lbl.setStyleSheet("color: #F1F5F9; font-size: 12px; background: transparent; border: none;")
+            lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             r_lay.addWidget(lbl, 1)
 
             del_btn = QPushButton("×")
@@ -482,8 +758,7 @@ class _RunningTodoPanel(QWidget):
             self._relayout_host()
             return
 
-        # Keep unchecked first, then checked
-        ordered = [t for t in todos if not t.get("done")] + [t for t in todos if t.get("done")]
+        ordered = self._store.ordered_todos()
         for item in ordered:
             tid = str(item.get("id") or "")
             is_done = bool(item.get("done"))
@@ -491,13 +766,17 @@ class _RunningTodoPanel(QWidget):
             due = str(item.get("due_hhmm") or "")
             is_carry = str(item.get("created_date") or today) < today
 
-            row = QFrame()
-            row.setStyleSheet(
-                "QFrame { background: rgba(15, 23, 42, 180); border-radius: 7px; }"
+            row = _DraggableRow(
+                kind="todo",
+                item_id=tid,
+                style_css="QFrame { background: rgba(15, 23, 42, 180); border: none; border-radius: 7px; }",
             )
             r_lay = QHBoxLayout(row)
-            r_lay.setContentsMargins(8, 6, 5, 6)
-            r_lay.setSpacing(7)
+            r_lay.setContentsMargins(6, 6, 5, 6)
+            r_lay.setSpacing(6)
+
+            grip = _DragGrip("#475569")
+            r_lay.addWidget(grip, 0, Qt.AlignmentFlag.AlignVCenter)
 
             cb = QCheckBox()
             cb.setChecked(is_done)
@@ -515,7 +794,8 @@ class _RunningTodoPanel(QWidget):
             lbl.setWordWrap(True)
             color = "#64748B" if is_done else "#F1F5F9"
             deco = "text-decoration: line-through;" if is_done else ""
-            lbl.setStyleSheet(f"color: {color}; font-size: 12px; background: transparent; {deco}")
+            lbl.setStyleSheet(f"color: {color}; font-size: 12px; background: transparent; border: none; {deco}")
+            lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             r_lay.addWidget(lbl, 1)
 
             if due and not is_done:
