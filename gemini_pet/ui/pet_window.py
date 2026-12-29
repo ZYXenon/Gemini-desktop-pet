@@ -128,10 +128,14 @@ class _SessionCard(QPushButton):
         self.session_id = session_id
         self.session_title = title
         self.session_source = source
+        self._is_alert = source in ("quota", "demo", "ext") or session_id in ("quota-alert", "__demo__")
         meta = STATES.get(state, STATES["idle"])
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedHeight(32)
-        self.setToolTip(f"{meta.label} · 点击跳转到 Antigravity 对应会话")
+        if self._is_alert:
+            self.setToolTip("提醒 · 点击标记知道了并关闭")
+        else:
+            self.setToolTip(f"{meta.label} · 点击跳转到 Antigravity 对应会话")
         self.setStyleSheet(
             "QPushButton { background: rgba(30, 41, 59, 195); border: 1px solid rgba(148, 163, 184, 55);"
             "border-radius: 8px; text-align: left; padding: 0 10px; }"
@@ -139,7 +143,7 @@ class _SessionCard(QPushButton):
             "QPushButton:pressed { background: rgba(67, 56, 202, 180); }"
         )
         self._accent = QColor(meta.accent_hex)
-        self._state_short = meta.short_label
+        self._state_short = "知道了" if self._is_alert else meta.short_label
         self._display_name = title or session_id
 
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -153,15 +157,16 @@ class _SessionCard(QPushButton):
         p.setBrush(self._accent)
         p.drawEllipse(QRectF(10, (h - 7) / 2.0, 7, 7))
 
-        # Compact right arrow + state badge text
-        right_w = 56
+        # Compact right arrow (sessions) or dismiss label (quota/ext reminders)
+        right_w = 60 if self._is_alert else 56
         badge_font = QFont("Microsoft YaHei UI", 8)
         p.setFont(badge_font)
         p.setPen(self._accent.lighter(130))
+        right_txt = "知道了 ×" if self._is_alert else f"{self._state_short} ↗"
         p.drawText(
             QRectF(w - right_w - 8, 0, right_w, h),
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-            f"{self._state_short} ↗",
+            right_txt,
         )
 
         # Elided session name ONLY (no thinking text!)
@@ -645,9 +650,27 @@ class ControlPopover(QWidget):
 
     def update_status(self, resolved: ResolvedState) -> None:
         meta = STATES.get(resolved.state, STATES["idle"])
-        count = len(resolved.active_tasks)
-        count_html = f" · <span style='color:#E2E8F0'>{count} 个活跃会话</span>" if count > 0 else ""
-        self._status_lbl.setText(f"当前状态：<b style='color:{meta.accent_hex}'>{meta.label}</b>{count_html}")
+        is_non_session_wait = (
+            resolved.state == "waiting"
+            and (
+                resolved.source in ("quota", "demo", "ext")
+                or resolved.active_session_id in ("quota-alert", "__demo__")
+            )
+        )
+        status_label = "有提醒" if is_non_session_wait else meta.label
+        real_cnt = sum(
+            1
+            for t in resolved.active_tasks
+            if t.source not in ("quota", "demo", "ext") and t.session_id not in ("quota-alert", "__demo__")
+        )
+        alert_cnt = len(resolved.active_tasks) - real_cnt
+        if real_cnt > 0:
+            count_html = f" · <span style='color:#E2E8F0'>{real_cnt} 个活跃会话</span>"
+        elif alert_cnt > 0:
+            count_html = f" · <span style='color:#E2E8F0'>{alert_cnt} 条提醒</span>"
+        else:
+            count_html = ""
+        self._status_lbl.setText(f"当前状态：<b style='color:{meta.accent_hex}'>{status_label}</b>{count_html}")
 
         items = resolved.active_tasks[:6]
         sig = tuple((t.session_id, self._session_display_name(t), t.state, t.source) for t in items)
@@ -1328,7 +1351,10 @@ class GeminiPetWindow(QWidget):
             )
 
     def _open_session_in_antigravity(self, session_id: str, title: str, source: str) -> None:
-        if session_id in ("quota-alert", "__demo__"):
+        if source in ("quota", "demo", "ext") or session_id in ("quota-alert", "__demo__"):
+            self.store.clear_session(session_id)
+            self.bubble.hide()
+            self._sync_state()
             return
         found, exact = _focus_antigravity_window(title_hint=title, exclude_hwnd=int(self.winId()))
         self.popover.hide()
