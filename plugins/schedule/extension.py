@@ -21,16 +21,18 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from PySide6.QtCore import QDate, QPoint, QRectF, QTime, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QFont, QPainter, QPen
+from PySide6.QtGui import QAction, QColor, QCursor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QDateEdit,
+    QDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QScrollArea,
     QTimeEdit,
@@ -266,6 +268,40 @@ class _ScheduleStore:
     def delete_event(self, event_id: str) -> None:
         self.events = [e for e in self.events if e.get("id") != event_id]
         self.save()
+
+    def get_event(self, event_id: str) -> Optional[dict]:
+        for e in self.events:
+            if e.get("id") == event_id:
+                return e
+        return None
+
+    def update_event(
+        self,
+        event_id: str,
+        day_iso: str,
+        title: str,
+        tag: str,
+        start: str = "",
+        end: str = "",
+    ) -> Optional[dict]:
+        clean_title = " ".join(str(title or "").split())[:80]
+        if not clean_title:
+            return None
+        for e in self.events:
+            if e.get("id") != event_id:
+                continue
+            old_date = str(e.get("date") or "")
+            old_start = str(e.get("start") or "")
+            e["date"] = day_iso
+            e["title"] = clean_title
+            e["tag"] = tag if tag in TAGS else "normal"
+            e["start"] = start
+            e["end"] = end if start else ""
+            if old_date != day_iso or old_start != start:
+                e["reminded_date"] = ""
+            self.save()
+            return e
+        return None
 
     def events_for_day(self, day_iso: str) -> List[dict]:
         items = [e for e in self.events if e.get("date") == day_iso]
@@ -508,11 +544,287 @@ def layout_timed_events(events: List[dict]) -> List[tuple[dict, int, int, int, i
     return result
 
 
+def _show_event_context_menu(
+    parent: QWidget,
+    global_pos: QPoint,
+    is_done: bool,
+    on_edit,
+    on_toggle,
+    on_delete,
+) -> None:
+    menu = QMenu(parent)
+    menu.setStyleSheet(
+        "QMenu { background: #181C2E; color: #F1F5F9; border: 1px solid #4338CA;"
+        "border-radius: 8px; padding: 4px; }"
+        "QMenu::item { padding: 5px 16px; border-radius: 5px; font-size: 11px; }"
+        "QMenu::item:selected { background: #3730A3; color: #FFFFFF; }"
+        "QMenu::separator { height: 1px; background: rgba(148,163,184,55); margin: 3px 6px; }"
+    )
+    edit_act = QAction("编辑", menu)
+    edit_act.triggered.connect(on_edit)
+    menu.addAction(edit_act)
+
+    done_act = QAction("取消完成" if is_done else "标记完成", menu)
+    done_act.triggered.connect(on_toggle)
+    menu.addAction(done_act)
+
+    menu.addSeparator()
+
+    del_act = QAction("删除", menu)
+    del_act.triggered.connect(on_delete)
+    menu.addAction(del_act)
+    menu.exec(global_pos)
+
+
+class _EventEditDialog(QDialog):
+    """Compact dark dialog for editing an existing schedule event."""
+
+    def __init__(self, event: dict, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("编辑日程")
+        self.setWindowFlags(
+            Qt.WindowType.Dialog
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedWidth(332)
+        self._event = event
+        self._tag = str(event.get("tag") or "normal")
+        if self._tag not in TAGS:
+            self._tag = "normal"
+        self._tag_btns: Dict[str, QPushButton] = {}
+        self.result_payload: Optional[dict] = None
+        self._drag_offset: Optional[QPoint] = None
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        head = QHBoxLayout()
+        title_lbl = QLabel("✦ 编辑日程")
+        title_lbl.setStyleSheet("color: #F8FAFC; font-weight: 700; font-size: 13px; background: transparent;")
+        head.addWidget(title_lbl)
+        head.addStretch()
+        x_btn = QPushButton("×")
+        x_btn.setFixedSize(22, 22)
+        x_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        x_btn.setStyleSheet(
+            "QPushButton { color: #94A3B8; background: transparent; border: none; font-size: 15px; }"
+            "QPushButton:hover { color: #FFFFFF; }"
+        )
+        x_btn.clicked.connect(self.reject)
+        head.addWidget(x_btn)
+        root.addLayout(head)
+
+        self.title_edit = QLineEdit(str(self._event.get("title") or ""))
+        self.title_edit.setPlaceholderText("日程标题…")
+        self.title_edit.setFixedHeight(30)
+        self.title_edit.setStyleSheet(
+            "QLineEdit { color: #F8FAFC; background: rgba(15, 23, 42, 235);"
+            "border: 1px solid rgba(129, 140, 248, 120); border-radius: 6px;"
+            "padding: 2px 9px; font-size: 12px; }"
+            "QLineEdit:focus { border-color: #818CF8; }"
+        )
+        self.title_edit.returnPressed.connect(self._on_save)
+        root.addWidget(self.title_edit)
+
+        picker_css = (
+            "QDateEdit, QTimeEdit { color: #E2E8F0; background: rgba(15, 23, 42, 230);"
+            "border: 1px solid rgba(148, 163, 184, 75); border-radius: 5px;"
+            "padding: 1px 5px; font-size: 11px; }"
+            "QDateEdit:disabled, QTimeEdit:disabled { color: #475569; background: rgba(15, 23, 42, 110); }"
+            "QDateEdit::drop-down { border: none; width: 14px; }"
+        )
+        dt_row = QHBoxLayout()
+        dt_row.setSpacing(6)
+        self.date_edit = QDateEdit()
+        self.date_edit.setCalendarPopup(True)
+        self.date_edit.setDisplayFormat("yyyy-MM-dd")
+        self.date_edit.setFixedHeight(25)
+        self.date_edit.setStyleSheet(picker_css)
+        raw_d = str(self._event.get("date") or date.today().isoformat())
+        try:
+            pd = date.fromisoformat(raw_d)
+        except ValueError:
+            pd = date.today()
+        self.date_edit.setDate(QDate(pd.year, pd.month, pd.day))
+        dt_row.addWidget(self.date_edit)
+
+        st_raw = str(self._event.get("start") or "")
+        en_raw = str(self._event.get("end") or "")
+        is_allday = not st_raw
+        self.allday_cb = QCheckBox("整天")
+        self.allday_cb.setChecked(is_allday)
+        self.allday_cb.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.allday_cb.setStyleSheet(
+            "QCheckBox { color: #CBD5E1; font-size: 11px; background: transparent; spacing: 4px; }"
+            "QCheckBox::indicator { width: 14px; height: 14px; border-radius: 3px;"
+            "border: 1px solid rgba(148,163,184,150); background: rgba(15,23,42,220); }"
+            "QCheckBox::indicator:checked { background: #6366F1; border-color: #818CF8; }"
+        )
+        self.allday_cb.toggled.connect(self._on_allday)
+        dt_row.addWidget(self.allday_cb)
+        dt_row.addStretch()
+        root.addLayout(dt_row)
+
+        tm_row = QHBoxLayout()
+        tm_row.setSpacing(6)
+        t_lbl = QLabel("时间:")
+        t_lbl.setStyleSheet("color: #94A3B8; font-size: 10px; background: transparent;")
+        tm_row.addWidget(t_lbl)
+
+        sm = _hhmm_to_min(st_raw)
+        em = _hhmm_to_min(en_raw)
+        qst = QTime(sm // 60, sm % 60) if sm is not None else QTime(9, 0)
+        qen = QTime(em // 60, em % 60) if em is not None else qst.addSecs(3600)
+
+        self.start_edit = QTimeEdit(qst)
+        self.start_edit.setDisplayFormat("HH:mm")
+        self.start_edit.setFixedHeight(25)
+        self.start_edit.setFixedWidth(68)
+        self.start_edit.setStyleSheet(picker_css)
+        self.start_edit.setEnabled(not is_allday)
+        self.start_edit.timeChanged.connect(self._sync_end)
+        tm_row.addWidget(self.start_edit)
+
+        sep = QLabel("-")
+        sep.setStyleSheet("color: #64748B; font-size: 11px; background: transparent;")
+        tm_row.addWidget(sep)
+
+        self.end_edit = QTimeEdit(qen)
+        self.end_edit.setDisplayFormat("HH:mm")
+        self.end_edit.setFixedHeight(25)
+        self.end_edit.setFixedWidth(68)
+        self.end_edit.setStyleSheet(picker_css)
+        self.end_edit.setEnabled(not is_allday)
+        tm_row.addWidget(self.end_edit)
+        tm_row.addStretch()
+        root.addLayout(tm_row)
+
+        tag_row = QHBoxLayout()
+        tag_row.setSpacing(5)
+        tl = QLabel("标签:")
+        tl.setStyleSheet("color: #94A3B8; font-size: 10px; background: transparent;")
+        tag_row.addWidget(tl)
+        for key in TAG_ORDER:
+            nm, _ = TAGS[key]
+            b = QPushButton(f"● {nm}")
+            b.setFixedHeight(22)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, k=key: self._pick_tag(k))
+            self._tag_btns[key] = b
+            tag_row.addWidget(b)
+        tag_row.addStretch()
+        root.addLayout(tag_row)
+        self._refresh_tags()
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        cancel_btn = QPushButton("取消")
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn.setFixedHeight(28)
+        cancel_btn.setStyleSheet(
+            "QPushButton { color: #CBD5E1; background: rgba(51, 65, 85, 220); border: none;"
+            "border-radius: 6px; padding: 0 14px; font-size: 11px; }"
+            "QPushButton:hover { background: rgba(71, 85, 105, 240); }"
+        )
+        cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(cancel_btn)
+
+        save_btn = QPushButton("保存")
+        save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        save_btn.setFixedHeight(28)
+        save_btn.setStyleSheet(
+            "QPushButton { color: #FFFFFF; background: #4F46E5; border: none;"
+            "border-radius: 6px; padding: 0 16px; font-size: 11px; font-weight: 600; }"
+            "QPushButton:hover { background: #6366F1; }"
+        )
+        save_btn.clicked.connect(self._on_save)
+        btn_row.addWidget(save_btn)
+        root.addLayout(btn_row)
+
+        QTimer.singleShot(0, lambda: (self.title_edit.setFocus(), self.title_edit.selectAll()))
+
+    def _on_allday(self, checked: bool) -> None:
+        self.start_edit.setEnabled(not checked)
+        self.end_edit.setEnabled(not checked)
+
+    def _sync_end(self, t: QTime) -> None:
+        if self.end_edit.time() <= t:
+            self.end_edit.setTime(t.addSecs(3600))
+
+    def _pick_tag(self, key: str) -> None:
+        self._tag = key
+        self._refresh_tags()
+
+    def _refresh_tags(self) -> None:
+        for key, btn in self._tag_btns.items():
+            _, hex_c = TAGS[key]
+            if key == self._tag:
+                btn.setStyleSheet(
+                    f"QPushButton {{ color: #FFFFFF; background: rgba(51, 65, 85, 240);"
+                    f"border: 1px solid {hex_c}; border-radius: 5px; padding: 0 7px; font-size: 10px; font-weight: 600; }}"
+                )
+            else:
+                btn.setStyleSheet(
+                    f"QPushButton {{ color: {hex_c}; background: rgba(15, 23, 42, 160);"
+                    "border: 1px solid transparent; border-radius: 5px; padding: 0 7px; font-size: 10px; }"
+                    "QPushButton:hover { background: rgba(30, 41, 59, 220); }"
+                )
+
+    def _on_save(self) -> None:
+        txt = self.title_edit.text().strip()
+        if not txt:
+            self.title_edit.setFocus()
+            return
+        qd = self.date_edit.date()
+        day_iso = date(qd.year(), qd.month(), qd.day()).isoformat()
+        if self.allday_cb.isChecked():
+            st, en = "", ""
+        else:
+            st = self.start_edit.time().toString("HH:mm")
+            en = self.end_edit.time().toString("HH:mm")
+        self.result_payload = {
+            "date": day_iso,
+            "title": txt,
+            "tag": self._tag,
+            "start": st,
+            "end": en,
+        }
+        self.accept()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(1, 1, self.width() - 2, self.height() - 2)
+        p.setBrush(QColor(18, 22, 38, 248))
+        p.setPen(QColor(129, 140, 248, 175))
+        p.drawRoundedRect(rect, 14, 14)
+
+
 class _DayTimelineCanvas(QWidget):
     """24-hour vertical grid painting hour lines, 'now' marker, and parallel event blocks."""
 
     toggled = Signal(str)
     deleted = Signal(str)
+    edit_requested = Signal(str)
 
     HOUR_HEIGHT = 44
     AXIS_W = 42
@@ -606,11 +918,21 @@ class _DayTimelineCanvas(QWidget):
             b_lay.addWidget(title_lbl)
             b_lay.addStretch()
 
-            def _toggle_ev(ev_obj, _id=eid) -> None:
+            def _mouse_ev(ev_obj, _id=eid, _done=is_done, _blk=block) -> None:
                 if ev_obj.button() == Qt.MouseButton.LeftButton:
                     self.toggled.emit(_id)
+                elif ev_obj.button() == Qt.MouseButton.RightButton:
+                    _show_event_context_menu(
+                        _blk,
+                        ev_obj.globalPosition().toPoint(),
+                        _done,
+                        on_edit=lambda _=False, i=_id: self.edit_requested.emit(i),
+                        on_toggle=lambda _=False, i=_id: self.toggled.emit(i),
+                        on_delete=lambda _=False, i=_id: self.deleted.emit(i),
+                    )
 
-            block.mouseReleaseEvent = _toggle_ev
+            block.setToolTip(f"{time_str} · {title}（{tag_name}）\n左键切换完成 · 右键编辑/删除")
+            block.mouseReleaseEvent = _mouse_ev
             block.show()
             self._blocks.append(block)
 
@@ -660,6 +982,7 @@ class _DayTimelineDrawer(QFrame):
     closed = Signal()
     toggled = Signal(str)
     deleted = Signal(str)
+    edit_requested = Signal(str)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -733,6 +1056,7 @@ class _DayTimelineDrawer(QFrame):
         self._canvas.setFixedWidth(298)
         self._canvas.toggled.connect(self.toggled.emit)
         self._canvas.deleted.connect(self.deleted.emit)
+        self._canvas.edit_requested.connect(self.edit_requested.emit)
         self._scroll.setWidget(self._canvas)
         lay.addWidget(self._scroll, 1)
 
@@ -783,11 +1107,23 @@ class _DayTimelineDrawer(QFrame):
                 deco = "text-decoration: line-through;" if is_done else ""
                 tb = QPushButton(title)
                 tb.setCursor(Qt.CursorShape.PointingHandCursor)
+                tb.setToolTip("左键切换完成 · 右键编辑/删除")
                 tb.setStyleSheet(
                     f"QPushButton {{ color: {'#94A3B8' if is_done else '#F8FAFC'}; background: transparent;"
                     f"border: none; text-align: left; font-size: 11px; {deco} }}"
                 )
                 tb.clicked.connect(lambda _=False, _id=eid: self.toggled.emit(_id))
+                tb.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                tb.customContextMenuRequested.connect(
+                    lambda pos, _w=tb, _id=eid, _dn=is_done: _show_event_context_menu(
+                        _w,
+                        _w.mapToGlobal(pos),
+                        _dn,
+                        on_edit=lambda _=False, i=_id: self.edit_requested.emit(i),
+                        on_toggle=lambda _=False, i=_id: self.toggled.emit(i),
+                        on_delete=lambda _=False, i=_id: self.deleted.emit(i),
+                    )
+                )
                 p_lay.addWidget(tb, 1)
 
                 db = QPushButton("×")
@@ -863,6 +1199,7 @@ class _CalendarWindow(QWidget):
         self._timeline_drawer.closed.connect(self._close_timeline)
         self._timeline_drawer.toggled.connect(lambda _id: (self._store.toggle_done(_id), self.refresh_all()))
         self._timeline_drawer.deleted.connect(lambda _id: (self._store.delete_event(_id), self.refresh_all()))
+        self._timeline_drawer.edit_requested.connect(self._edit_event)
         self._timeline_drawer.hide()
         outer.addWidget(self._timeline_drawer)
 
@@ -1288,6 +1625,30 @@ class _CalendarWindow(QWidget):
         self._timeline_open = True
         self.refresh_all()
 
+    def _edit_event(self, event_id: str) -> None:
+        ev = self._store.get_event(event_id)
+        if ev is None:
+            return
+        dlg = _EventEditDialog(ev, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.result_payload is not None:
+            p = dlg.result_payload
+            self._store.update_event(
+                event_id=event_id,
+                day_iso=p["date"],
+                title=p["title"],
+                tag=p["tag"],
+                start=p["start"],
+                end=p["end"],
+            )
+            try:
+                nd = date.fromisoformat(p["date"])
+                self._selected = nd
+                self._view_year, self._view_month = nd.year, nd.month
+                self.date_edit.setDate(QDate(nd.year, nd.month, nd.day))
+            except ValueError:
+                pass
+            self.refresh_all()
+
     def _add_event(self) -> None:
         txt = self.event_input.text()
         if not txt.strip():
@@ -1571,7 +1932,7 @@ class _CalendarWindow(QWidget):
 
             title_btn = QPushButton(title)
             title_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            title_btn.setToolTip(f"{tag_name} · 点击切换完成状态")
+            title_btn.setToolTip(f"{tag_name} · 左键切换完成 · 右键编辑/删除")
             deco = "text-decoration: line-through;" if is_done else ""
             title_btn.setStyleSheet(
                 f"QPushButton {{ color: {'#64748B' if is_done else '#F1F5F9'}; background: transparent;"
@@ -1579,6 +1940,17 @@ class _CalendarWindow(QWidget):
                 "QPushButton:hover { color: #FFFFFF; }"
             )
             title_btn.clicked.connect(lambda _=False, _id=eid: (self._store.toggle_done(_id), self.refresh_all()))
+            title_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            title_btn.customContextMenuRequested.connect(
+                lambda pos, _w=title_btn, _id=eid, _dn=is_done: _show_event_context_menu(
+                    _w,
+                    _w.mapToGlobal(pos),
+                    _dn,
+                    on_edit=lambda _=False, i=_id: self._edit_event(i),
+                    on_toggle=lambda _=False, i=_id: (self._store.toggle_done(i), self.refresh_all()),
+                    on_delete=lambda _=False, i=_id: (self._store.delete_event(i), self.refresh_all()),
+                )
+            )
             c_lay.addWidget(title_btn, 1)
 
             del_btn = QPushButton("×")
