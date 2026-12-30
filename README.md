@@ -128,7 +128,7 @@ Gemi separates **open-source optional plugins**, **private local extensions**, a
 
 ### Built-in Optional Plugins / 内置可选插件
 - **`Running & Todo`** (`plugins/daily_focus/`, enabled by default): Track multiple things you're currently doing (`Running`) alongside a daily checklist with optional `HH:MM` bubble reminders (e.g., `15:30 开组会`), plus double-click inline editing, drag-and-drop reordering & cross-list conversion (`Running ⇄ Todo`), a low-key **`Ideas 存钱罐`** corner jar (right-click → `Ideas 存钱罐`, or drag cards onto the bottom bar) with random pick & one-click promote (`→R` / `→T`), a compact `▶ Running` strip on the Overview tab, and live AI background task status. Unchecked items carry over across days cleanly.
-- **`日程日历`** (`plugins/schedule/`, enabled by default): Standalone dark-glass month calendar window (right-click → `日程日历`) with solar & major Chinese holidays (2025–2028) + daily Gemi festival greeting bubbles, color tags (`日常 / 重要 / 会议 / DDL`), time-range parsing (`15:30-16:30 组会`), upcoming event strip, and `HH:MM` bubble reminders.
+- **`日程日历`** (`plugins/schedule/`, enabled by default): Standalone dark-glass month calendar window (right-click → `日程日历`) with solar & major Chinese holidays (2025–2028) + daily Gemi festival greeting bubbles, **friends' yearly birthdays** (`生日` button inside the calendar window — no extra right-click entry!), color tags (`日常 / 重要 / 会议 / DDL`), time-range parsing (`15:30-16:30 组会`), upcoming event strip, and `HH:MM` bubble reminders.
 
 ### How to Enable / Disable Plugins / 如何开关插件
 1. **Right-click Gemi** → **`插件管理`** → check or uncheck any built-in plugin, then **restart Gemi** to apply.

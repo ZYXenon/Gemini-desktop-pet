@@ -46,6 +46,7 @@ TAG_ORDER = ["normal", "important", "meeting", "ddl"]
 
 _WEEKDAYS_ZH = ["一", "二", "三", "四", "五", "六", "日"]
 _TIME_RANGE_RE = re.compile(r"^\s*([01]?\d|2[0-3])[:：]([0-5]\d)(?:\s*[-~～到]\s*([01]?\d|2[0-3])[:：]([0-5]\d))?\s+(.+)$")
+_BDAY_RE = re.compile(r"^\s*(\d{1,2})\s*(?:[-/.月])\s*(\d{1,2})\s*日?\s+(.+)$")
 
 
 def _load_holidays_module():
@@ -70,6 +71,7 @@ class _ScheduleStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.events: List[dict] = []
+        self.birthdays: List[dict] = []
         self.last_holiday_greeted: str = ""
         self.load()
 
@@ -81,6 +83,8 @@ class _ScheduleStore:
             if isinstance(raw, dict):
                 if isinstance(raw.get("events"), list):
                     self.events = [e for e in raw["events"] if isinstance(e, dict)]
+                if isinstance(raw.get("birthdays"), list):
+                    self.birthdays = [b for b in raw["birthdays"] if isinstance(b, dict)]
                 self.last_holiday_greeted = str(raw.get("last_holiday_greeted") or "")
         except Exception:
             pass
@@ -90,7 +94,11 @@ class _ScheduleStore:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.path.write_text(
                 json.dumps(
-                    {"events": self.events, "last_holiday_greeted": self.last_holiday_greeted},
+                    {
+                        "events": self.events,
+                        "birthdays": self.birthdays,
+                        "last_holiday_greeted": self.last_holiday_greeted,
+                    },
                     ensure_ascii=False,
                     indent=2,
                 ),
@@ -98,6 +106,93 @@ class _ScheduleStore:
             )
         except Exception:
             pass
+
+    @staticmethod
+    def parse_birthday(raw_text: str) -> Optional[tuple[int, int, str, str]]:
+        """Parse `05-12 小明`, `5/12 小明 备注`, or `5月12日 小明` -> (month, day, name, note)."""
+        s = " ".join(str(raw_text or "").split())
+        m = _BDAY_RE.match(s)
+        if not m:
+            return None
+        month, day = int(m.group(1)), int(m.group(2))
+        rest = m.group(3).strip()
+        if not rest:
+            return None
+        try:
+            # Validate against leap year 2024 so 2-29 is accepted
+            date(2024, month, day)
+        except ValueError:
+            return None
+        parts = rest.split(" ", 1)
+        name = parts[0][:24]
+        note = parts[1][:60] if len(parts) > 1 else ""
+        return month, day, name, note
+
+    def add_birthday(self, raw_text: str) -> Optional[dict]:
+        parsed = self.parse_birthday(raw_text)
+        if parsed is None:
+            return None
+        month, day, name, note = parsed
+        item = {
+            "id": uuid.uuid4().hex[:8],
+            "name": name,
+            "month": month,
+            "day": day,
+            "note": note,
+            "greeted_year": 0,
+        }
+        self.birthdays.append(item)
+        self.save()
+        return item
+
+    def delete_birthday(self, bid: str) -> None:
+        self.birthdays = [b for b in self.birthdays if b.get("id") != bid]
+        self.save()
+
+    @staticmethod
+    def _next_occurrence(month: int, day: int, year: int) -> date:
+        if month == 2 and day == 29 and not calendar.isleap(year):
+            return date(year, 2, 28)
+        return date(year, month, day)
+
+    def birthdays_for_date(self, target: date) -> List[dict]:
+        hits = []
+        for b in self.birthdays:
+            try:
+                occ = self._next_occurrence(int(b["month"]), int(b["day"]), target.year)
+            except Exception:
+                continue
+            if occ == target:
+                hits.append(b)
+        return hits
+
+    def days_until_birthday(self, b: dict, today: Optional[date] = None) -> int:
+        ref = today or date.today()
+        m, d = int(b.get("month", 1)), int(b.get("day", 1))
+        occ = self._next_occurrence(m, d, ref.year)
+        if occ < ref:
+            occ = self._next_occurrence(m, d, ref.year + 1)
+        return (occ - ref).days
+
+    def sorted_birthdays(self, today: Optional[date] = None) -> List[tuple[int, dict]]:
+        ref = today or date.today()
+        items = [(self.days_until_birthday(b, ref), b) for b in self.birthdays]
+        items.sort(key=lambda x: (x[0], int(x[1].get("month", 1)), int(x[1].get("day", 1))))
+        return items
+
+    def pop_due_birthdays(self, today: Optional[date] = None) -> List[dict]:
+        """Return friends whose birthday is today and haven't been greeted this year."""
+        ref = today or date.today()
+        due: List[dict] = []
+        changed = False
+        for b in self.birthdays_for_date(ref):
+            if int(b.get("greeted_year") or 0) != ref.year:
+                b["greeted_year"] = ref.year
+                due.append(b)
+                changed = True
+        if changed:
+            self.save()
+        return due
 
     def pop_holiday_greeting_if_due(self, today: Optional[date] = None) -> Optional[object]:
         """Return today's HolidayInfo once per day (persisted), else None."""
@@ -224,6 +319,7 @@ class _DayCell(QPushButton):
         is_selected: bool,
         dot_colors: List[str],
         holiday=None,
+        birthdays: Optional[List[dict]] = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -233,11 +329,18 @@ class _DayCell(QPushButton):
         self._is_selected = is_selected
         self._dot_colors = dot_colors
         self._holiday = holiday
+        self._birthdays = birthdays or []
         self._hovered = False
         self.setFixedSize(50, 48)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        tips = []
         if holiday is not None:
-            self.setToolTip(f"{holiday.name} · {holiday.greeting}")
+            tips.append(f"{holiday.name} · {holiday.greeting}")
+        for b in self._birthdays:
+            note = f"（{b['note']}）" if b.get("note") else ""
+            tips.append(f"🎂 {b.get('name', '')} 生日{note}")
+        if tips:
+            self.setToolTip("\n".join(tips))
         self.setStyleSheet("QPushButton { background: transparent; border: none; }")
 
     def enterEvent(self, event) -> None:  # noqa: N802
@@ -282,27 +385,31 @@ class _DayCell(QPushButton):
             txt_color = QColor("#475569")
             weight = QFont.Weight.Normal
 
+        has_sub = (self._holiday is not None) or bool(self._birthdays)
         p.setFont(QFont("Microsoft YaHei UI", 10, weight))
         p.setPen(txt_color)
-        num_y = 2 if self._holiday is not None else 6
+        num_y = 2 if has_sub else 6
         num_rect = QRectF(0, num_y, self.width(), 20)
         p.drawText(num_rect, Qt.AlignmentFlag.AlignCenter, str(self.day.day))
 
-        # Holiday short label
-        if self._holiday is not None:
+        # Holiday / Birthday short label
+        if has_sub:
             p.setFont(QFont("Microsoft YaHei UI", 7, QFont.Weight.DemiBold))
-            if self._is_selected:
-                hc = QColor("#FDE68A")
-            elif not self._in_month:
-                hc = QColor("#64748B")
+            if self._holiday is not None:
+                sub_txt = self._holiday.name
+                hc = QColor("#FDE68A") if self._is_selected else (QColor("#64748B") if not self._in_month else QColor("#FB7185" if self._holiday.major else "#FBBF24"))
             else:
-                hc = QColor("#FB7185" if self._holiday.major else "#FBBF24")
+                bname = str(self._birthdays[0].get("name") or "")
+                sub_txt = f"{bname[:2]}生日" if len(self._birthdays) == 1 else f"{len(self._birthdays)}人生日"
+                hc = QColor("#FCE7F3") if self._is_selected else (QColor("#64748B") if not self._in_month else QColor("#F472B6"))
             p.setPen(hc)
-            p.drawText(QRectF(1, 21, self.width() - 2, 14), Qt.AlignmentFlag.AlignCenter, self._holiday.name)
+            p.drawText(QRectF(1, 21, self.width() - 2, 14), Qt.AlignmentFlag.AlignCenter, sub_txt)
 
-        # Event indicator dots (up to 3)
-        if self._dot_colors:
-            dots = self._dot_colors[:3]
+        # Event indicator dots (up to 3; add pink dot if holiday+birthday coincide)
+        dots = list(self._dot_colors[:3])
+        if self._holiday is not None and self._birthdays and "#F472B6" not in dots:
+            dots = (["#F472B6"] + dots)[:3]
+        if dots:
             gap = 7.0
             start_x = self.width() / 2.0 - (len(dots) - 1) * gap / 2.0
             p.setPen(Qt.PenStyle.NoPen)
@@ -322,6 +429,7 @@ class _CalendarWindow(QWidget):
         self._view_month = today.month
         self._selected = today
         self._active_tag = "normal"
+        self._bday_mode = False
         self._drag_offset: Optional[QPoint] = None
         self._tag_buttons: Dict[str, QPushButton] = {}
 
@@ -358,37 +466,44 @@ class _CalendarWindow(QWidget):
             "font-size: 13px; font-weight: 600; }"
             "QPushButton:hover { color: #FFFFFF; background: rgba(51, 65, 85, 225); }"
         )
-        prev_btn = QPushButton("‹")
-        prev_btn.setFixedSize(24, 24)
-        prev_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        prev_btn.setStyleSheet(nav_btn_css)
-        prev_btn.clicked.connect(lambda: self._shift_month(-1))
-        title_row.addWidget(prev_btn)
+        self._prev_btn = QPushButton("‹")
+        self._prev_btn.setFixedSize(24, 24)
+        self._prev_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._prev_btn.setStyleSheet(nav_btn_css)
+        self._prev_btn.clicked.connect(lambda: self._shift_month(-1))
+        title_row.addWidget(self._prev_btn)
 
         self._month_lbl = QLabel("")
-        self._month_lbl.setFixedWidth(92)
+        self._month_lbl.setFixedWidth(82)
         self._month_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._month_lbl.setStyleSheet("color: #E0E7FF; font-weight: 700; font-size: 12px; background: transparent;")
         title_row.addWidget(self._month_lbl)
 
-        next_btn = QPushButton("›")
-        next_btn.setFixedSize(24, 24)
-        next_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        next_btn.setStyleSheet(nav_btn_css)
-        next_btn.clicked.connect(lambda: self._shift_month(1))
-        title_row.addWidget(next_btn)
+        self._next_btn = QPushButton("›")
+        self._next_btn.setFixedSize(24, 24)
+        self._next_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._next_btn.setStyleSheet(nav_btn_css)
+        self._next_btn.clicked.connect(lambda: self._shift_month(1))
+        title_row.addWidget(self._next_btn)
 
-        today_btn = QPushButton("今天")
-        today_btn.setFixedHeight(24)
-        today_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        today_btn.setStyleSheet(
+        self._today_btn = QPushButton("今天")
+        self._today_btn.setFixedHeight(24)
+        self._today_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._today_btn.setStyleSheet(
             "QPushButton { color: #C7D2FE; background: rgba(67, 56, 202, 130);"
             "border: 1px solid rgba(129, 140, 248, 120); border-radius: 6px;"
-            "padding: 0 8px; font-size: 10px; font-weight: 600; }"
+            "padding: 0 7px; font-size: 10px; font-weight: 600; }"
             "QPushButton:hover { color: #FFFFFF; background: rgba(79, 70, 229, 210); }"
         )
-        today_btn.clicked.connect(self._jump_today)
-        title_row.addWidget(today_btn)
+        self._today_btn.clicked.connect(self._jump_today)
+        title_row.addWidget(self._today_btn)
+
+        self._bday_toggle_btn = QPushButton("生日")
+        self._bday_toggle_btn.setFixedHeight(24)
+        self._bday_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._bday_toggle_btn.setToolTip("查看 / 管理每年重复提醒的朋友生日")
+        self._bday_toggle_btn.clicked.connect(self._toggle_bday_view)
+        title_row.addWidget(self._bday_toggle_btn)
 
         close_btn = QPushButton("×")
         close_btn.setFixedSize(24, 24)
@@ -402,7 +517,8 @@ class _CalendarWindow(QWidget):
         root.addLayout(title_row)
 
         # --- Month Grid Card ---
-        cal_card = QFrame()
+        self._cal_card = QFrame()
+        cal_card = self._cal_card
         cal_card.setObjectName("calCard")
         cal_card.setStyleSheet(
             "QFrame#calCard { background: rgba(30, 41, 59, 160); border-radius: 11px; }"
@@ -429,7 +545,8 @@ class _CalendarWindow(QWidget):
         root.addWidget(cal_card)
 
         # --- Selected Day Schedule Card ---
-        agenda_card = QFrame()
+        self._agenda_card = QFrame()
+        agenda_card = self._agenda_card
         agenda_card.setObjectName("agendaCard")
         agenda_card.setStyleSheet(
             "QFrame#agendaCard { background: rgba(30, 41, 59, 175); border-radius: 11px; }"
@@ -458,6 +575,17 @@ class _CalendarWindow(QWidget):
         )
         self._holiday_banner.hide()
         a_lay.addWidget(self._holiday_banner)
+
+        # Birthday banner (only shown when selected date has friend birthdays)
+        self._bday_banner = QLabel("")
+        self._bday_banner.setWordWrap(True)
+        self._bday_banner.setStyleSheet(
+            "color: #FCE7F3; background: rgba(157, 23, 77, 115);"
+            "border: 1px solid rgba(244, 114, 182, 140); border-radius: 7px;"
+            "padding: 5px 8px; font-size: 10px;"
+        )
+        self._bday_banner.hide()
+        a_lay.addWidget(self._bday_banner)
 
         # Quick add row
         in_row = QHBoxLayout()
@@ -523,6 +651,79 @@ class _CalendarWindow(QWidget):
         a_lay.addWidget(self._scroll)
         root.addWidget(agenda_card)
 
+        # --- Friends' Birthdays Card (toggled via header 「生日」 button) ---
+        self._bday_card = QFrame()
+        self._bday_card.setObjectName("bdayCard")
+        self._bday_card.setStyleSheet(
+            "QFrame#bdayCard { background: rgba(30, 41, 59, 175); border-radius: 11px; }"
+        )
+        b_lay = QVBoxLayout(self._bday_card)
+        b_lay.setContentsMargins(12, 10, 12, 10)
+        b_lay.setSpacing(8)
+
+        b_head = QHBoxLayout()
+        b_title = QLabel("朋友生日 · 每年自动提醒")
+        b_title.setStyleSheet("color: #F9A8D4; font-size: 12px; font-weight: 700; background: transparent;")
+        b_head.addWidget(b_title)
+        b_head.addStretch()
+        self._bday_count_lbl = QLabel("0 位")
+        self._bday_count_lbl.setStyleSheet("color: #94A3B8; font-size: 10px; background: transparent;")
+        b_head.addWidget(self._bday_count_lbl)
+        b_lay.addLayout(b_head)
+
+        b_in_row = QHBoxLayout()
+        b_in_row.setSpacing(6)
+        self.bday_input = QLineEdit()
+        self.bday_input.setPlaceholderText("如 05-12 小明 或 5月12日 小红 爱奶茶")
+        self.bday_input.setFixedHeight(28)
+        self.bday_input.setStyleSheet(
+            "QLineEdit { color: #F8FAFC; background: rgba(15, 23, 42, 225);"
+            "border: 1px solid rgba(244, 114, 182, 110); border-radius: 6px;"
+            "padding: 2px 9px; font-size: 11px; }"
+            "QLineEdit:focus { border-color: #F472B6; }"
+        )
+        self.bday_input.returnPressed.connect(self._add_birthday)
+        b_in_row.addWidget(self.bday_input, 1)
+
+        add_bday_btn = QPushButton("+")
+        add_bday_btn.setFixedSize(28, 28)
+        add_bday_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_bday_btn.setStyleSheet(
+            "QPushButton { color: #FFFFFF; background: #DB2777; border: none;"
+            "border-radius: 6px; font-size: 15px; font-weight: 700; }"
+            "QPushButton:hover { background: #EC4899; }"
+        )
+        add_bday_btn.clicked.connect(self._add_birthday)
+        b_in_row.addWidget(add_bday_btn)
+        b_lay.addLayout(b_in_row)
+
+        self._bday_err_lbl = QLabel("")
+        self._bday_err_lbl.setStyleSheet("color: #FDA4AF; font-size: 10px; background: transparent;")
+        self._bday_err_lbl.hide()
+        b_lay.addWidget(self._bday_err_lbl)
+
+        self._bday_scroll = QScrollArea()
+        self._bday_scroll.setWidgetResizable(True)
+        self._bday_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._bday_scroll.setMaximumHeight(280)
+        self._bday_scroll.setStyleSheet(
+            "QScrollArea { background: transparent; }"
+            "QScrollBar:vertical { width: 5px; background: transparent; }"
+            "QScrollBar::handle:vertical { background: rgba(148,163,184,90); border-radius: 2px; }"
+        )
+        self._bday_list_widget = QWidget()
+        self._bday_list_widget.setStyleSheet("background: transparent;")
+        self._bday_list_layout = QVBoxLayout(self._bday_list_widget)
+        self._bday_list_layout.setContentsMargins(0, 0, 2, 0)
+        self._bday_list_layout.setSpacing(5)
+        self._bday_scroll.setWidget(self._bday_list_widget)
+        b_lay.addWidget(self._bday_scroll)
+
+        self._bday_card.hide()
+        root.addWidget(self._bday_card)
+
+        self._refresh_bday_button_style()
+
         # --- Footer: Next Upcoming ---
         self._footer_lbl = QLabel("")
         self._footer_lbl.setStyleSheet("color: #94A3B8; font-size: 10px; background: transparent;")
@@ -577,9 +778,153 @@ class _CalendarWindow(QWidget):
         self.event_input.clear()
         self.refresh_all()
 
+    def _refresh_bday_button_style(self) -> None:
+        if self._bday_mode:
+            self._bday_toggle_btn.setText("日历")
+            self._bday_toggle_btn.setStyleSheet(
+                "QPushButton { color: #FFFFFF; background: rgba(219, 39, 119, 215);"
+                "border: 1px solid rgba(244, 114, 182, 220); border-radius: 6px;"
+                "padding: 0 7px; font-size: 10px; font-weight: 600; }"
+                "QPushButton:hover { background: rgba(236, 72, 153, 240); }"
+            )
+        else:
+            self._bday_toggle_btn.setText("生日")
+            self._bday_toggle_btn.setStyleSheet(
+                "QPushButton { color: #F9A8D4; background: rgba(157, 23, 77, 105);"
+                "border: 1px solid rgba(244, 114, 182, 110); border-radius: 6px;"
+                "padding: 0 7px; font-size: 10px; font-weight: 600; }"
+                "QPushButton:hover { color: #FFFFFF; background: rgba(219, 39, 119, 195); }"
+            )
+
+    def _toggle_bday_view(self) -> None:
+        self._bday_mode = not self._bday_mode
+        self._bday_err_lbl.hide()
+        self._cal_card.setVisible(not self._bday_mode)
+        self._agenda_card.setVisible(not self._bday_mode)
+        self._prev_btn.setVisible(not self._bday_mode)
+        self._month_lbl.setVisible(not self._bday_mode)
+        self._next_btn.setVisible(not self._bday_mode)
+        self._today_btn.setVisible(not self._bday_mode)
+        self._bday_card.setVisible(self._bday_mode)
+        self._refresh_bday_button_style()
+        self.refresh_all()
+        if self._bday_mode:
+            self.bday_input.setFocus()
+
+    def _add_birthday(self) -> None:
+        txt = self.bday_input.text()
+        if not txt.strip():
+            return
+        added = self._store.add_birthday(txt)
+        if added is None:
+            self._bday_err_lbl.setText("格式不对哦，请输入如：05-12 小明 或 5月12日 小红")
+            self._bday_err_lbl.show()
+            return
+        self._bday_err_lbl.hide()
+        self.bday_input.clear()
+        self.refresh_all()
+
+    def _jump_to_birthday(self, b: dict) -> None:
+        today = date.today()
+        m, d = int(b.get("month", 1)), int(b.get("day", 1))
+        occ = self._store._next_occurrence(m, d, today.year)
+        if occ < today:
+            occ = self._store._next_occurrence(m, d, today.year + 1)
+        self._selected = occ
+        self._view_year, self._view_month = occ.year, occ.month
+        if self._bday_mode:
+            self._toggle_bday_view()
+        else:
+            self.refresh_all()
+
+    def _refresh_birthdays(self) -> None:
+        while self._bday_list_layout.count():
+            ch = self._bday_list_layout.takeAt(0)
+            w = ch.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+        items = self._store.sorted_birthdays()
+        self._bday_count_lbl.setText(f"{len(items)} 位")
+
+        if not items:
+            empty = QLabel("还没有记录朋友生日～\n在上方输入如「05-12 小明」即可每年自动提醒")
+            empty.setWordWrap(True)
+            empty.setStyleSheet("color: #64748B; font-size: 11px; padding: 10px 2px; background: transparent;")
+            self._bday_list_layout.addWidget(empty)
+            self._bday_scroll.setFixedHeight(58)
+            return
+
+        for days_left, b in items:
+            bid = str(b.get("id") or "")
+            name = str(b.get("name") or "")
+            note = str(b.get("note") or "")
+            date_txt = f"{int(b['month']):02d}月{int(b['day']):02d}日"
+            cd_txt = "今天！" if days_left == 0 else ("明天" if days_left == 1 else f"{days_left}天后")
+            cd_color = "#FFFFFF" if days_left == 0 else ("#F9A8D4" if days_left <= 7 else "#94A3B8")
+            cd_bg = "rgba(219, 39, 119, 210)" if days_left == 0 else "rgba(15, 23, 42, 165)"
+
+            row = QFrame()
+            row.setObjectName("bdayRow")
+            row.setStyleSheet("QFrame#bdayRow { background: rgba(15, 23, 42, 185); border-radius: 7px; }")
+            r_lay = QHBoxLayout(row)
+            r_lay.setContentsMargins(0, 0, 6, 0)
+            r_lay.setSpacing(7)
+
+            stripe = QFrame()
+            stripe.setFixedWidth(4)
+            stripe.setStyleSheet(
+                "background: #F472B6; border-top-left-radius: 7px; border-bottom-left-radius: 7px;"
+            )
+            r_lay.addWidget(stripe)
+
+            d_lbl = QLabel(date_txt)
+            d_lbl.setStyleSheet("color: #FBCFE8; font-family: Consolas, monospace; font-size: 10px; background: transparent;")
+            r_lay.addWidget(d_lbl)
+
+            display = f"{name} · {note}" if note else name
+            jump_btn = QPushButton(display)
+            jump_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            jump_btn.setToolTip("点击跳转到日历上对应日期")
+            jump_btn.setStyleSheet(
+                "QPushButton { color: #F1F5F9; background: transparent; border: none;"
+                "text-align: left; font-size: 12px; padding: 7px 0; }"
+                "QPushButton:hover { color: #FFFFFF; }"
+            )
+            jump_btn.clicked.connect(lambda _=False, _b=b: self._jump_to_birthday(_b))
+            r_lay.addWidget(jump_btn, 1)
+
+            cd_lbl = QLabel(cd_txt)
+            cd_lbl.setFixedHeight(20)
+            cd_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            cd_lbl.setStyleSheet(
+                f"color: {cd_color}; background: {cd_bg}; border-radius: 5px;"
+                "padding: 0px 6px; font-size: 10px; font-weight: 600;"
+            )
+            r_lay.addWidget(cd_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+            del_btn = QPushButton("×")
+            del_btn.setFixedSize(20, 20)
+            del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            del_btn.setStyleSheet(
+                "QPushButton { color: #64748B; background: transparent; border: none; font-size: 14px; }"
+                "QPushButton:hover { color: #F87171; }"
+            )
+            del_btn.clicked.connect(lambda _=False, _id=bid: (self._store.delete_birthday(_id), self.refresh_all()))
+            r_lay.addWidget(del_btn)
+
+            self._bday_list_layout.addWidget(row)
+
+        self._bday_list_layout.addStretch()
+        est_h = min(280, max(48, len(items) * 40 + 6))
+        self._bday_scroll.setFixedHeight(est_h)
+
     def refresh_all(self) -> None:
         self.refresh_grid()
         self.refresh_agenda()
+        self._refresh_birthdays()
         self.refresh_footer()
         self.layout().activate()
         self.resize(self.width(), self.sizeHint().height())
@@ -611,6 +956,7 @@ class _CalendarWindow(QWidget):
                     is_selected=(d == self._selected),
                     dot_colors=dots_map.get(iso, []),
                     holiday=get_holiday(d),
+                    birthdays=self._store.birthdays_for_date(d),
                 )
                 cell.clicked.connect(lambda _=False, _d=d: self._on_day_clicked(_d))
                 self._grid.addWidget(cell, r, c)
@@ -635,6 +981,14 @@ class _CalendarWindow(QWidget):
             self._holiday_banner.show()
         else:
             self._holiday_banner.hide()
+
+        bdays = self._store.birthdays_for_date(self._selected)
+        if bdays:
+            names = "、".join(str(b.get("name") or "") for b in bdays)
+            self._bday_banner.setText(f"生日 · 这天是 {names} 的生日，记得送祝福呀～")
+            self._bday_banner.show()
+        else:
+            self._bday_banner.hide()
 
         items = self._store.events_for_day(self._selected.isoformat())
         self._day_count_lbl.setText(f"{len(items)} 条")
@@ -799,6 +1153,17 @@ def register(ctx) -> None:
                 ttl=14.0,
                 show_bubble=True,
                 session_id="ext:holiday",
+            )
+        for b in store.pop_due_birthdays():
+            bname = str(b.get("name") or "朋友")
+            note = f"（{b['note']}）" if b.get("note") else ""
+            ctx.notify(
+                state="completed",
+                title="生日提醒",
+                message=f"今天是「{bname}」的生日{note}，记得送祝福呀～",
+                ttl=16.0,
+                show_bubble=True,
+                session_id=f"ext:bday:{b.get('id', '')}",
             )
 
     def _check_due() -> None:
