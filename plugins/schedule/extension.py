@@ -47,6 +47,7 @@ TAG_ORDER = ["normal", "important", "meeting", "ddl"]
 _WEEKDAYS_ZH = ["一", "二", "三", "四", "五", "六", "日"]
 _TIME_RANGE_RE = re.compile(r"^\s*([01]?\d|2[0-3])[:：]([0-5]\d)(?:\s*[-~～到]\s*([01]?\d|2[0-3])[:：]([0-5]\d))?\s+(.+)$")
 _BDAY_RE = re.compile(r"^\s*(\d{1,2})\s*(?:[-/.月])\s*(\d{1,2})\s*日?\s+(.+)$")
+_BDAY_NAME_FIRST_RE = re.compile(r"^\s*(\S+)\s+(\d{1,2})\s*(?:[-/.月])\s*(\d{1,2})\s*日?(?:\s+(.+))?$")
 
 
 def _load_holidays_module():
@@ -109,23 +110,29 @@ class _ScheduleStore:
 
     @staticmethod
     def parse_birthday(raw_text: str) -> Optional[tuple[int, int, str, str]]:
-        """Parse `05-12 小明`, `5/12 小明 备注`, or `5月12日 小明` -> (month, day, name, note)."""
+        """Parse `小明 5.12 [备注]`, `05-12 小明 [备注]`, or `5月12日 小明` -> (month, day, name, note)."""
         s = " ".join(str(raw_text or "").split())
-        m = _BDAY_RE.match(s)
-        if not m:
-            return None
-        month, day = int(m.group(1)), int(m.group(2))
-        rest = m.group(3).strip()
-        if not rest:
-            return None
+        m_nf = _BDAY_NAME_FIRST_RE.match(s)
+        if m_nf:
+            name = m_nf.group(1)[:24]
+            month, day = int(m_nf.group(2)), int(m_nf.group(3))
+            note = (m_nf.group(4) or "").strip()[:60]
+        else:
+            m = _BDAY_RE.match(s)
+            if not m:
+                return None
+            month, day = int(m.group(1)), int(m.group(2))
+            rest = m.group(3).strip()
+            if not rest:
+                return None
+            parts = rest.split(" ", 1)
+            name = parts[0][:24]
+            note = parts[1][:60] if len(parts) > 1 else ""
         try:
             # Validate against leap year 2024 so 2-29 is accepted
             date(2024, month, day)
         except ValueError:
             return None
-        parts = rest.split(" ", 1)
-        name = parts[0][:24]
-        note = parts[1][:60] if len(parts) > 1 else ""
         return month, day, name, note
 
     def add_birthday(self, raw_text: str) -> Optional[dict]:
@@ -674,7 +681,7 @@ class _CalendarWindow(QWidget):
         b_in_row = QHBoxLayout()
         b_in_row.setSpacing(6)
         self.bday_input = QLineEdit()
-        self.bday_input.setPlaceholderText("如 05-12 小明 或 5月12日 小红 爱奶茶")
+        self.bday_input.setPlaceholderText("如 小明 5.12 或 小红 12.30 爱喝奶茶")
         self.bday_input.setFixedHeight(28)
         self.bday_input.setStyleSheet(
             "QLineEdit { color: #F8FAFC; background: rgba(15, 23, 42, 225);"
@@ -817,7 +824,7 @@ class _CalendarWindow(QWidget):
             return
         added = self._store.add_birthday(txt)
         if added is None:
-            self._bday_err_lbl.setText("格式不对哦，请输入如：05-12 小明 或 5月12日 小红")
+            self._bday_err_lbl.setText("格式不对哦，请输入如：小明 5.12 或 05-12 小明")
             self._bday_err_lbl.show()
             return
         self._bday_err_lbl.hide()
@@ -850,7 +857,7 @@ class _CalendarWindow(QWidget):
         self._bday_count_lbl.setText(f"{len(items)} 位")
 
         if not items:
-            empty = QLabel("还没有记录朋友生日～\n在上方输入如「05-12 小明」即可每年自动提醒")
+            empty = QLabel("还没有记录朋友生日～\n在上方输入如「小明 5.12」即可每年自动提醒")
             empty.setWordWrap(True)
             empty.setStyleSheet("color: #64748B; font-size: 11px; padding: 10px 2px; background: transparent;")
             self._bday_list_layout.addWidget(empty)
