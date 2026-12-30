@@ -544,6 +544,28 @@ def layout_timed_events(events: List[dict]) -> List[tuple[dict, int, int, int, i
     return result
 
 
+_ARROW_UP_URL = Path(__file__).with_name("arrow_up.svg").as_posix()
+_ARROW_DOWN_URL = Path(__file__).with_name("arrow_down.svg").as_posix()
+_PICKER_CSS = (
+    "QDateEdit, QTimeEdit { color: #F1F5F9; background: rgba(15, 23, 42, 235);"
+    "border: 1px solid rgba(148, 163, 184, 90); border-radius: 5px;"
+    "padding: 1px 4px 1px 6px; font-size: 11px; }"
+    "QDateEdit:disabled, QTimeEdit:disabled { color: #475569; background: rgba(15, 23, 42, 110); border-color: rgba(71, 85, 105, 70); }"
+    "QDateEdit::drop-down { width: 16px; border: none; border-left: 1px solid rgba(148, 163, 184, 65);"
+    "background: rgba(51, 65, 85, 210); border-top-right-radius: 4px; border-bottom-right-radius: 4px; }"
+    "QDateEdit::drop-down:hover { background: rgba(79, 70, 229, 225); }"
+    f"QDateEdit::down-arrow {{ image: url({_ARROW_DOWN_URL}); width: 8px; height: 5px; }}"
+    "QTimeEdit::up-button, QTimeEdit::down-button { width: 16px; background: rgba(51, 65, 85, 220);"
+    "border: none; border-left: 1px solid rgba(148, 163, 184, 65); }"
+    "QTimeEdit::up-button { border-top-right-radius: 4px; border-bottom: 1px solid rgba(148, 163, 184, 45); }"
+    "QTimeEdit::down-button { border-bottom-right-radius: 4px; }"
+    "QTimeEdit::up-button:hover, QTimeEdit::down-button:hover { background: rgba(79, 70, 229, 235); }"
+    "QTimeEdit::up-button:disabled, QTimeEdit::down-button:disabled { background: rgba(30, 41, 59, 100); }"
+    f"QTimeEdit::up-arrow {{ image: url({_ARROW_UP_URL}); width: 8px; height: 5px; }}"
+    f"QTimeEdit::down-arrow {{ image: url({_ARROW_DOWN_URL}); width: 8px; height: 5px; }}"
+)
+
+
 def _show_event_context_menu(
     parent: QWidget,
     global_pos: QPoint,
@@ -631,13 +653,7 @@ class _EventEditDialog(QDialog):
         self.title_edit.returnPressed.connect(self._on_save)
         root.addWidget(self.title_edit)
 
-        picker_css = (
-            "QDateEdit, QTimeEdit { color: #E2E8F0; background: rgba(15, 23, 42, 230);"
-            "border: 1px solid rgba(148, 163, 184, 75); border-radius: 5px;"
-            "padding: 1px 5px; font-size: 11px; }"
-            "QDateEdit:disabled, QTimeEdit:disabled { color: #475569; background: rgba(15, 23, 42, 110); }"
-            "QDateEdit::drop-down { border: none; width: 14px; }"
-        )
+        picker_css = _PICKER_CSS
         dt_row = QHBoxLayout()
         dt_row.setSpacing(6)
         self.date_edit = QDateEdit()
@@ -1366,13 +1382,7 @@ class _CalendarWindow(QWidget):
         a_lay.addLayout(in_row)
 
         # Date + All-Day / Start-End Time picker row
-        picker_css = (
-            "QDateEdit, QTimeEdit { color: #E2E8F0; background: rgba(15, 23, 42, 220);"
-            "border: 1px solid rgba(148, 163, 184, 70); border-radius: 5px;"
-            "padding: 1px 5px; font-size: 10px; }"
-            "QDateEdit:disabled, QTimeEdit:disabled { color: #475569; background: rgba(15, 23, 42, 110); }"
-            "QDateEdit::drop-down { border: none; width: 14px; }"
-        )
+        picker_css = _PICKER_CSS
         dt_row = QHBoxLayout()
         dt_row.setSpacing(5)
         self.date_edit = QDateEdit()
