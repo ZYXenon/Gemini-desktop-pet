@@ -8,10 +8,11 @@ Toggle on/off via right-click -> 「插件管理」 (default: enabled).
 from __future__ import annotations
 
 PLUGIN_NAME = "日程日历"
-PLUGIN_DESC = "独立月历日程窗口，支持颜色标签、时间段解析与到点气泡提醒"
+PLUGIN_DESC = "独立月历日程窗口，支持节假日标注、Gemi 节日祝贺、时间段解析与到点提醒"
 DEFAULT_ENABLED = True
 
 import calendar
+import importlib.util
 import json
 import re
 import uuid
@@ -47,10 +48,29 @@ _WEEKDAYS_ZH = ["一", "二", "三", "四", "五", "六", "日"]
 _TIME_RANGE_RE = re.compile(r"^\s*([01]?\d|2[0-3])[:：]([0-5]\d)(?:\s*[-~～到]\s*([01]?\d|2[0-3])[:：]([0-5]\d))?\s+(.+)$")
 
 
+def _load_holidays_module():
+    """Load sibling holidays.py reliably even when plugin is imported via spec_from_file_location."""
+    import sys
+
+    hp = Path(__file__).with_name("holidays.py")
+    mod_name = "gemini_pet_plugin_schedule_holidays"
+    spec = importlib.util.spec_from_file_location(mod_name, str(hp))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_HOLIDAYS = _load_holidays_module()
+get_holiday = _HOLIDAYS.get_holiday
+
+
 class _ScheduleStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.events: List[dict] = []
+        self.last_holiday_greeted: str = ""
         self.load()
 
     def load(self) -> None:
@@ -58,8 +78,10 @@ class _ScheduleStore:
             return
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and isinstance(raw.get("events"), list):
-                self.events = [e for e in raw["events"] if isinstance(e, dict)]
+            if isinstance(raw, dict):
+                if isinstance(raw.get("events"), list):
+                    self.events = [e for e in raw["events"] if isinstance(e, dict)]
+                self.last_holiday_greeted = str(raw.get("last_holiday_greeted") or "")
         except Exception:
             pass
 
@@ -67,11 +89,28 @@ class _ScheduleStore:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.path.write_text(
-                json.dumps({"events": self.events}, ensure_ascii=False, indent=2),
+                json.dumps(
+                    {"events": self.events, "last_holiday_greeted": self.last_holiday_greeted},
+                    ensure_ascii=False,
+                    indent=2,
+                ),
                 encoding="utf-8",
             )
         except Exception:
             pass
+
+    def pop_holiday_greeting_if_due(self, today: Optional[date] = None) -> Optional[object]:
+        """Return today's HolidayInfo once per day (persisted), else None."""
+        ref = today or date.today()
+        iso = ref.isoformat()
+        if self.last_holiday_greeted == iso:
+            return None
+        hol = get_holiday(ref)
+        if hol is None:
+            return None
+        self.last_holiday_greeted = iso
+        self.save()
+        return hol
 
     @staticmethod
     def parse_input(raw_text: str) -> tuple[str, str, str]:
@@ -175,7 +214,7 @@ class _ScheduleStore:
 
 
 class _DayCell(QPushButton):
-    """Custom-painted calendar day cell with clean selection ring & event dots."""
+    """Custom-painted calendar day cell with holiday label, selection ring & event dots."""
 
     def __init__(
         self,
@@ -184,6 +223,7 @@ class _DayCell(QPushButton):
         is_today: bool,
         is_selected: bool,
         dot_colors: List[str],
+        holiday=None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -192,9 +232,12 @@ class _DayCell(QPushButton):
         self._is_today = is_today
         self._is_selected = is_selected
         self._dot_colors = dot_colors
+        self._holiday = holiday
         self._hovered = False
-        self.setFixedSize(50, 42)
+        self.setFixedSize(50, 48)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        if holiday is not None:
+            self.setToolTip(f"{holiday.name} · {holiday.greeting}")
         self.setStyleSheet("QPushButton { background: transparent; border: none; }")
 
     def enterEvent(self, event) -> None:  # noqa: N802
@@ -241,8 +284,21 @@ class _DayCell(QPushButton):
 
         p.setFont(QFont("Microsoft YaHei UI", 10, weight))
         p.setPen(txt_color)
-        num_rect = QRectF(0, 4, self.width(), 22)
+        num_y = 2 if self._holiday is not None else 6
+        num_rect = QRectF(0, num_y, self.width(), 20)
         p.drawText(num_rect, Qt.AlignmentFlag.AlignCenter, str(self.day.day))
+
+        # Holiday short label
+        if self._holiday is not None:
+            p.setFont(QFont("Microsoft YaHei UI", 7, QFont.Weight.DemiBold))
+            if self._is_selected:
+                hc = QColor("#FDE68A")
+            elif not self._in_month:
+                hc = QColor("#64748B")
+            else:
+                hc = QColor("#FB7185" if self._holiday.major else "#FBBF24")
+            p.setPen(hc)
+            p.drawText(QRectF(1, 21, self.width() - 2, 14), Qt.AlignmentFlag.AlignCenter, self._holiday.name)
 
         # Event indicator dots (up to 3)
         if self._dot_colors:
@@ -252,7 +308,7 @@ class _DayCell(QPushButton):
             p.setPen(Qt.PenStyle.NoPen)
             for idx, hex_c in enumerate(dots):
                 p.setBrush(QColor("#FFFFFF") if self._is_selected else QColor(hex_c))
-                p.drawEllipse(QRectF(start_x + idx * gap - 2.3, 29.0, 4.6, 4.6))
+                p.drawEllipse(QRectF(start_x + idx * gap - 2.2, 37.5, 4.4, 4.4))
 
 
 class _CalendarWindow(QWidget):
@@ -392,6 +448,17 @@ class _CalendarWindow(QWidget):
         a_head.addWidget(self._day_count_lbl)
         a_lay.addLayout(a_head)
 
+        # Holiday greeting banner (only shown when selected date is a holiday)
+        self._holiday_banner = QLabel("")
+        self._holiday_banner.setWordWrap(True)
+        self._holiday_banner.setStyleSheet(
+            "color: #FFE4E6; background: rgba(159, 18, 57, 115);"
+            "border: 1px solid rgba(251, 113, 133, 125); border-radius: 7px;"
+            "padding: 5px 8px; font-size: 10px;"
+        )
+        self._holiday_banner.hide()
+        a_lay.addWidget(self._holiday_banner)
+
         # Quick add row
         in_row = QHBoxLayout()
         in_row.setSpacing(6)
@@ -520,8 +587,11 @@ class _CalendarWindow(QWidget):
     def refresh_grid(self) -> None:
         while self._grid.count():
             ch = self._grid.takeAt(0)
-            if ch.widget() is not None:
-                ch.widget().deleteLater()
+            w = ch.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
 
         self._month_lbl.setText(f"{self._view_year}年 {self._view_month:02d}月")
         today = date.today()
@@ -540,6 +610,7 @@ class _CalendarWindow(QWidget):
                     is_today=(d == today),
                     is_selected=(d == self._selected),
                     dot_colors=dots_map.get(iso, []),
+                    holiday=get_holiday(d),
                 )
                 cell.clicked.connect(lambda _=False, _d=d: self._on_day_clicked(_d))
                 self._grid.addWidget(cell, r, c)
@@ -547,13 +618,23 @@ class _CalendarWindow(QWidget):
     def refresh_agenda(self) -> None:
         while self._list_layout.count():
             ch = self._list_layout.takeAt(0)
-            if ch.widget() is not None:
-                ch.widget().deleteLater()
+            w = ch.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
 
         wd = _WEEKDAYS_ZH[self._selected.weekday()]
         today = date.today()
         suffix = " · 今天" if self._selected == today else (" · 明天" if self._selected == today + timedelta(days=1) else "")
         self._day_title_lbl.setText(f"{self._selected.month}月{self._selected.day}日 周{wd}{suffix}")
+
+        hol = get_holiday(self._selected)
+        if hol is not None:
+            self._holiday_banner.setText(f"{hol.name} · {hol.greeting}")
+            self._holiday_banner.show()
+        else:
+            self._holiday_banner.hide()
 
         items = self._store.events_for_day(self._selected.isoformat())
         self._day_count_lbl.setText(f"{len(items)} 条")
@@ -705,10 +786,23 @@ def register(ctx) -> None:
             holder["win"] = win
         win.show_on_cursor_screen()
 
-    # Background timer checks today's HH:MM reminders every 20 seconds
+    # Background timer checks today's HH:MM reminders and daily holiday greeting
     timer = QTimer()
 
+    def _check_holiday() -> None:
+        hol = store.pop_holiday_greeting_if_due()
+        if hol is not None:
+            ctx.notify(
+                state="completed",
+                title=f"{hol.name}快乐",
+                message=hol.greeting,
+                ttl=14.0,
+                show_bubble=True,
+                session_id="ext:holiday",
+            )
+
     def _check_due() -> None:
+        _check_holiday()
         for ev in store.due_reminders():
             st = str(ev.get("start") or "")
             title = str(ev.get("title") or "")
@@ -721,6 +815,7 @@ def register(ctx) -> None:
                 session_id=f"ext:sched:{ev.get('id', '')}",
             )
 
+    QTimer.singleShot(5000, _check_holiday)
     timer.timeout.connect(_check_due)
     timer.start(20000)
     holder["timer"] = timer
