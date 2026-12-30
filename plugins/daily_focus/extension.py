@@ -119,6 +119,19 @@ class _FocusState:
         self.running = [r for r in self.running if r.get("id") != item_id]
         self.save()
 
+    def update_running(self, item_id: str, raw_text: str) -> bool:
+        s = " ".join(str(raw_text or "").split())[:80]
+        if not s:
+            return False
+        for r in self.running:
+            if r.get("id") == item_id:
+                if r.get("text") == s:
+                    return False
+                r["text"] = s
+                self.save()
+                return True
+        return False
+
     def add_todo(self, raw_text: str) -> Optional[dict]:
         s = " ".join(str(raw_text or "").split())
         if not s:
@@ -151,6 +164,31 @@ class _FocusState:
         self.todos = [t for t in self.todos if t.get("id") != todo_id]
         self.save()
 
+    def update_todo(self, todo_id: str, raw_text: str) -> bool:
+        s = " ".join(str(raw_text or "").split())
+        if not s:
+            return False
+        due_hhmm = ""
+        m = _TIME_RE.match(s)
+        if m:
+            due_hhmm = f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
+            s = m.group(3).strip()
+        if not s:
+            return False
+        s = s[:80]
+        for t in self.todos:
+            if t.get("id") == todo_id:
+                old_due = str(t.get("due_hhmm") or "")
+                if t.get("text") == s and old_due == due_hhmm:
+                    return False
+                t["text"] = s
+                t["due_hhmm"] = due_hhmm
+                if old_due != due_hhmm:
+                    t["reminded_date"] = ""
+                self.save()
+                return True
+        return False
+
     def ordered_todos(self) -> List[dict]:
         return [t for t in self.todos if not t.get("done")] + [t for t in self.todos if t.get("done")]
 
@@ -170,6 +208,19 @@ class _FocusState:
     def remove_idea(self, idea_id: str) -> None:
         self.ideas = [i for i in self.ideas if i.get("id") != idea_id]
         self.save()
+
+    def update_idea(self, idea_id: str, raw_text: str) -> bool:
+        s = " ".join(str(raw_text or "").split())[:100]
+        if not s:
+            return False
+        for it in self.ideas:
+            if it.get("id") == idea_id:
+                if it.get("text") == s:
+                    return False
+                it["text"] = s
+                self.save()
+                return True
+        return False
 
     def pick_random_idea(self, exclude_id: str = "") -> Optional[dict]:
         if not self.ideas:
@@ -360,25 +411,82 @@ class _DragGrip(QWidget):
                 p.drawEllipse(QRectF(cx - 1.1, cy - 1.1, 2.2, 2.2))
 
 
-class _DraggableRow(QFrame):
-    """Draggable Running or Todo row that emits a MIME drag payload."""
+class _InlineEditLine(QLineEdit):
+    """Single-line inline editor that commits on Enter/blur and cancels cleanly on Esc."""
 
-    def __init__(self, kind: str, item_id: str, style_css: str, parent=None) -> None:
+    committed = Signal(str)
+    canceled = Signal()
+
+    def __init__(self, text: str, border_hex: str = "#818CF8", parent=None) -> None:
+        super().__init__(text, parent)
+        self._done = False
+        self.setFixedHeight(24)
+        self.setStyleSheet(
+            "QLineEdit { color: #FFFFFF; background: rgba(15, 23, 42, 245);"
+            f"border: 1px solid {border_hex}; border-radius: 5px; padding: 1px 6px; font-size: 12px; }}"
+        )
+        self.returnPressed.connect(self._commit)
+        QTimer.singleShot(0, self._focus_select)
+
+    def _focus_select(self) -> None:
+        self.setFocus()
+        self.selectAll()
+
+    def _commit(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        self.committed.emit(self.text())
+
+    def _cancel(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        self.canceled.emit()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Escape:
+            self._cancel()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        super().focusOutEvent(event)
+        self._commit()
+
+
+class _DraggableRow(QFrame):
+    """Draggable Running or Todo row that emits a MIME drag payload and supports double-click edit."""
+
+    edit_requested = Signal()
+
+    def __init__(self, kind: str, item_id: str, style_css: str, drag_enabled: bool = True, parent=None) -> None:
         super().__init__(parent)
         self.kind = kind
         self.item_id = item_id
+        self._drag_enabled = drag_enabled
         self._press_pos: Optional[QPoint] = None
         self.setStyleSheet(style_css)
-        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setCursor(Qt.CursorShape.OpenHandCursor if drag_enabled else Qt.CursorShape.IBeamCursor)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_enabled:
+            self._press_pos = None
+            self.edit_requested.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton:
+        if self._drag_enabled and event.button() == Qt.MouseButton.LeftButton:
             self._press_pos = event.position().toPoint()
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         if (
-            self._press_pos is not None
+            self._drag_enabled
+            and self._press_pos is not None
             and (event.buttons() & Qt.MouseButton.LeftButton)
             and (event.position().toPoint() - self._press_pos).manhattanLength()
             >= QApplication.startDragDistance()
@@ -642,6 +750,7 @@ class _IdeasWindow(QWidget):
         self._store = store
         self._on_notify = on_notify
         self._picked_id = ""
+        self._editing_idea_id = ""
         self._drag_offset: Optional[QPoint] = None
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -840,17 +949,48 @@ class _IdeasWindow(QWidget):
             text = str(item.get("text") or "")
             created = str(item.get("created_date") or "")
             short_date = created[5:] if len(created) >= 10 else created
+            is_editing = (iid == self._editing_idea_id)
 
             row = QFrame()
             row.setStyleSheet("QFrame { background: rgba(15, 23, 42, 185); border-radius: 7px; }")
+            row.setToolTip("双击文字编辑")
             r_lay = QVBoxLayout(row)
             r_lay.setContentsMargins(9, 6, 7, 6)
             r_lay.setSpacing(4)
 
-            top = QLabel(text)
-            top.setWordWrap(True)
-            top.setStyleSheet("color: #F1F5F9; font-size: 12px; background: transparent;")
-            r_lay.addWidget(top)
+            if is_editing:
+                ed = _InlineEditLine(text, border_hex="#FBBF24")
+
+                def _save_idea(new_txt: str, _id: str = iid) -> None:
+                    self._editing_idea_id = ""
+                    if self._store.update_idea(_id, new_txt):
+                        if self._picked_id == _id:
+                            updated = next((x for x in self._store.ideas if x.get("id") == _id), None)
+                            if updated is not None:
+                                self._pick_lbl.setText(f"闲着没事？要不要试试：\n{updated.get('text', '')}")
+                        self.promoted.emit()
+                    QTimer.singleShot(0, self.refresh)
+
+                def _cancel_idea() -> None:
+                    self._editing_idea_id = ""
+                    QTimer.singleShot(0, self.refresh)
+
+                ed.committed.connect(_save_idea)
+                ed.canceled.connect(_cancel_idea)
+                r_lay.addWidget(ed)
+            else:
+                top = QLabel(text)
+                top.setWordWrap(True)
+                top.setCursor(Qt.CursorShape.IBeamCursor)
+                top.setStyleSheet("color: #F1F5F9; font-size: 12px; background: transparent;")
+
+                def _start_edit_idea(ev, _id: str = iid) -> None:
+                    if ev.button() == Qt.MouseButton.LeftButton:
+                        self._editing_idea_id = _id
+                        self.refresh()
+
+                top.mouseDoubleClickEvent = _start_edit_idea
+                r_lay.addWidget(top)
 
             bot = QHBoxLayout()
             bot.setSpacing(5)
@@ -941,6 +1081,8 @@ class _RunningTodoPanel(QWidget):
         self._badge = badge
         self._on_open_ideas = on_open_ideas
         self._on_roll_ideas = on_roll_ideas
+        self._editing_running_id = ""
+        self._editing_todo_id = ""
         self._build_ui()
         self.refresh_all()
 
@@ -1113,6 +1255,32 @@ class _RunningTodoPanel(QWidget):
         self.todo_input.clear()
         self.refresh_todos()
 
+    def _begin_edit_running(self, item_id: str) -> None:
+        self._editing_running_id = item_id
+        self.refresh_running()
+
+    def _commit_edit_running(self, item_id: str, new_txt: str) -> None:
+        self._editing_running_id = ""
+        self._store.update_running(item_id, new_txt)
+        QTimer.singleShot(0, self.refresh_running)
+
+    def _cancel_edit_running(self) -> None:
+        self._editing_running_id = ""
+        QTimer.singleShot(0, self.refresh_running)
+
+    def _begin_edit_todo(self, item_id: str) -> None:
+        self._editing_todo_id = item_id
+        self.refresh_todos()
+
+    def _commit_edit_todo(self, item_id: str, new_txt: str) -> None:
+        self._editing_todo_id = ""
+        self._store.update_todo(item_id, new_txt)
+        QTimer.singleShot(0, self.refresh_todos)
+
+    def _cancel_edit_todo(self) -> None:
+        self._editing_todo_id = ""
+        QTimer.singleShot(0, self.refresh_todos)
+
     def refresh_all(self) -> None:
         self.refresh_running()
         self.refresh_ai_status()
@@ -1140,6 +1308,7 @@ class _RunningTodoPanel(QWidget):
         for item in items:
             rid = str(item.get("id") or "")
             text = str(item.get("text") or "")
+            is_editing = (rid == self._editing_running_id)
 
             row = _DraggableRow(
                 kind="running",
@@ -1148,7 +1317,10 @@ class _RunningTodoPanel(QWidget):
                     "QFrame { background: rgba(15, 23, 42, 185); "
                     "border: 1px solid rgba(129, 140, 248, 80); border-radius: 7px; }"
                 ),
+                drag_enabled=not is_editing,
             )
+            row.setToolTip("双击编辑 · 按住拖动排序或移到 Todo / Ideas")
+            row.edit_requested.connect(lambda _id=rid: self._begin_edit_running(_id))
             r_lay = QHBoxLayout(row)
             r_lay.setContentsMargins(6, 6, 5, 6)
             r_lay.setSpacing(6)
@@ -1161,11 +1333,17 @@ class _RunningTodoPanel(QWidget):
             dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             r_lay.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
 
-            lbl = QLabel(text)
-            lbl.setWordWrap(True)
-            lbl.setStyleSheet("color: #F1F5F9; font-size: 12px; background: transparent; border: none;")
-            lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-            r_lay.addWidget(lbl, 1)
+            if is_editing:
+                ed = _InlineEditLine(text, border_hex="#818CF8")
+                ed.committed.connect(lambda val, _id=rid: self._commit_edit_running(_id, val))
+                ed.canceled.connect(self._cancel_edit_running)
+                r_lay.addWidget(ed, 1)
+            else:
+                lbl = QLabel(text)
+                lbl.setWordWrap(True)
+                lbl.setStyleSheet("color: #F1F5F9; font-size: 12px; background: transparent; border: none;")
+                lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+                r_lay.addWidget(lbl, 1)
 
             del_btn = QPushButton("×")
             del_btn.setFixedSize(20, 20)
@@ -1230,12 +1408,16 @@ class _RunningTodoPanel(QWidget):
             text = str(item.get("text") or "")
             due = str(item.get("due_hhmm") or "")
             is_carry = str(item.get("created_date") or today) < today
+            is_editing = (tid == self._editing_todo_id)
 
             row = _DraggableRow(
                 kind="todo",
                 item_id=tid,
                 style_css="QFrame { background: rgba(15, 23, 42, 180); border: none; border-radius: 7px; }",
+                drag_enabled=not is_editing,
             )
+            row.setToolTip("双击编辑（支持改 HH:MM 提醒时间）· 按住拖动排序或移到 Running / Ideas")
+            row.edit_requested.connect(lambda _id=tid: self._begin_edit_todo(_id))
             r_lay = QHBoxLayout(row)
             r_lay.setContentsMargins(6, 6, 5, 6)
             r_lay.setSpacing(6)
@@ -1255,22 +1437,29 @@ class _RunningTodoPanel(QWidget):
             cb.toggled.connect(lambda checked, _id=tid: (self._store.toggle_todo(_id, checked), self.refresh_todos()))
             r_lay.addWidget(cb, 0, Qt.AlignmentFlag.AlignTop)
 
-            lbl = QLabel(text)
-            lbl.setWordWrap(True)
-            color = "#64748B" if is_done else "#F1F5F9"
-            deco = "text-decoration: line-through;" if is_done else ""
-            lbl.setStyleSheet(f"color: {color}; font-size: 12px; background: transparent; border: none; {deco}")
-            lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-            r_lay.addWidget(lbl, 1)
+            if is_editing:
+                seed = f"{due} {text}" if due else text
+                ed = _InlineEditLine(seed, border_hex="#34D399")
+                ed.committed.connect(lambda val, _id=tid: self._commit_edit_todo(_id, val))
+                ed.canceled.connect(self._cancel_edit_todo)
+                r_lay.addWidget(ed, 1)
+            else:
+                lbl = QLabel(text)
+                lbl.setWordWrap(True)
+                color = "#64748B" if is_done else "#F1F5F9"
+                deco = "text-decoration: line-through;" if is_done else ""
+                lbl.setStyleSheet(f"color: {color}; font-size: 12px; background: transparent; border: none; {deco}")
+                lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+                r_lay.addWidget(lbl, 1)
 
-            if due and not is_done:
+            if not is_editing and due and not is_done:
                 due_lbl = QLabel(due)
                 due_lbl.setStyleSheet(
                     "color: #FDE68A; background: rgba(180, 83, 9, 145);"
                     "border-radius: 4px; padding: 1px 5px; font-size: 10px;"
                 )
                 r_lay.addWidget(due_lbl, 0, Qt.AlignmentFlag.AlignTop)
-            elif is_carry and not is_done:
+            elif not is_editing and is_carry and not is_done:
                 tag_lbl = QLabel("昨日")
                 tag_lbl.setStyleSheet(
                     "color: #C7D2FE; background: rgba(67, 56, 202, 145);"
