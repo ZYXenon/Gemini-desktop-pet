@@ -8,7 +8,7 @@ import os
 import time
 from typing import Optional
 
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QCursor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -564,11 +564,18 @@ class ControlPopover(QWidget):
 
     def relayout_height(self) -> None:
         cur = self._stack.currentWidget()
-        if cur is not None and cur.layout() is not None:
-            cur.layout().activate()
+        if cur is not None:
+            if cur.layout() is not None:
+                cur.layout().invalidate()
+                cur.layout().activate()
+            cur.updateGeometry()
+            self._stack.setFixedHeight(max(0, cur.sizeHint().height()))
         self._stack.updateGeometry()
-        self.layout().activate()
-        self.resize(self.width(), self.sizeHint().height())
+        if self.layout() is not None:
+            self.layout().invalidate()
+            self.layout().activate()
+        target_h = self.sizeHint().height()
+        self.resize(self.width(), target_h)
 
     def _show_account_menu(self) -> None:
         menu = QMenu(self)
@@ -830,12 +837,14 @@ class GeminiPetWindow(QWidget):
         self._always_on_top = bool(user_config.get("always_on_top", True))
         self._show_bubbles = bool(user_config.get("show_bubbles", True))
         self._lock_position = bool(user_config.get("lock_position", False))
+        self._follow_cursor = bool(user_config.get("follow_cursor", True))
         self._quota_alerts = bool(user_config.get("quota_alerts", True))
         self._quick_approval = bool(user_config.get("quick_approval", True))
 
         self._dragging = False
         self._drag_moved = False
         self._drag_offset = QPoint()
+        self._pressed_zone: Optional[str] = None
         self._hovered = False
         self._last_bubble_token = -1
         self._current_resolved = self.store.resolve()
@@ -1089,11 +1098,20 @@ class GeminiPetWindow(QWidget):
                 self._visual_state_since = now
 
         # Track global cursor offset softly for living companion feel
-        cursor_pos = QCursor.pos()
-        center = self.frameGeometry().center()
-        dx = (cursor_pos.x() - center.x()) / 380.0
-        dy = (cursor_pos.y() - center.y()) / 380.0
-        self.engine.set_cursor_offset(dx, dy)
+        if self._follow_cursor:
+            cursor_pos = self.mapFromGlobal(QCursor.pos())
+            raw_dx = cursor_pos.x() - self.width() / 2
+            raw_dy = cursor_pos.y() - self.height() / 2
+            if self.engine.idle_rig:
+                eye_dy = raw_dy + 13 * self._scale  # eye line above the window center
+                radius = (raw_dx * raw_dx + eye_dy * eye_dy + (92 * self._scale) ** 2) ** 0.5
+                dx, dy = raw_dx / radius, eye_dy / radius
+                rel = (raw_dx / max(self._scale, 0.25), eye_dy / max(self._scale, 0.25))
+                self.engine.set_cursor_offset(dx, dy, cursor_rel=rel, follow_cursor=True)
+            else:
+                self.engine.set_cursor_offset(raw_dx / 380.0, raw_dy / 380.0, cursor_rel=None, follow_cursor=True)
+        else:
+            self.engine.set_cursor_offset(0.0, 0.0, cursor_rel=None, follow_cursor=False)
         self.engine.step(dt, self._visual_state)
 
         if self.bubble.isVisible():
@@ -1123,11 +1141,24 @@ class GeminiPetWindow(QWidget):
         self._hovered = False
         super().leaveEvent(event)
 
+    def event(self, event) -> bool:
+        if event.type() in (QEvent.Type.UngrabMouse, QEvent.Type.Hide) and getattr(self, "_dragging", False):
+            self._dragging = False
+            self._pressed_zone = None
+            if self.engine.rig:
+                self.engine.rig.release(dragged=True)
+        return super().event(event)
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
             self._dragging = True
             self._drag_moved = False
             self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._pressed_zone = None
+            rig = self.engine.idle_rig
+            if rig and self._current_resolved.state == "idle":
+                self._pressed_zone = rig.hit(event.position())
+                rig.press(self._pressed_zone)
             if not self._lock_position:
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
@@ -1140,10 +1171,27 @@ class GeminiPetWindow(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        if self._dragging and not self._lock_position:
+        if self._dragging:
             delta = event.globalPosition().toPoint() - self._drag_offset - self.frameGeometry().topLeft()
-            if delta.manhattanLength() > 3:
+            rig = self.engine.idle_rig
+            if rig and rig.held in ("head", "hair_l", "hair_r") and rig.touch_age >= 0.18:
+                # After a deliberate hold, allow short strokes without moving the window.
+                if self._lock_position or delta.manhattanLength() <= 14 * self._scale:
+                    rig.stroke(delta.x() / self._scale)
+                    event.accept()
+                    return
+            if self._lock_position:
+                event.accept()
+                return
+            if not self._drag_moved:
+                if delta.manhattanLength() <= 3:
+                    event.accept()
+                    return
                 self._drag_moved = True
+                if self.engine.rig:
+                    self.engine.rig.release(dragged=True)
+            if rig:
+                rig.drag(delta.x() / self._scale, delta.y() / self._scale)
             self.move(event.globalPosition().toPoint() - self._drag_offset)
             if self.bubble.isVisible():
                 self.bubble.reposition(self._anchor_top_center())
@@ -1158,6 +1206,8 @@ class GeminiPetWindow(QWidget):
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton and self._dragging:
             self._dragging = False
+            if self.engine.rig:
+                self.engine.rig.release()
             self.setCursor(Qt.CursorShape.OpenHandCursor if not self._lock_position else Qt.CursorShape.PointingHandCursor)
             if self._drag_moved:
                 self._clamp_to_screen()
@@ -1170,7 +1220,8 @@ class GeminiPetWindow(QWidget):
                     self.approval_card.position_near(self.frameGeometry())
             else:
                 pos = event.position()
-                self._on_pet_clicked(pos.x(), pos.y())
+                self._on_pet_clicked(pos.x(), pos.y(), self._pressed_zone)
+            self._pressed_zone = None
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -1182,8 +1233,15 @@ class GeminiPetWindow(QWidget):
             return
         super().mouseDoubleClickEvent(event)
 
-    def _on_pet_clicked(self, pos_x: Optional[float] = None, pos_y: Optional[float] = None) -> None:
+    def _on_pet_clicked(
+        self, pos_x: Optional[float] = None, pos_y: Optional[float] = None, pressed_zone: Optional[str] = None
+    ) -> None:
         resolved = self.store.resolve()
+        # A gesture begun on idle must not clear an alert that arrived mid-press.
+        if pressed_zone is not None:
+            if resolved.state == "idle" and pressed_zone in ("body", "nape"):
+                self.engine.trigger_pat()
+            return
         if resolved.state in ("waiting", "error", "completed"):
             self.engine.trigger_pat()
             self.store.dismiss_current_alert()
@@ -1200,7 +1258,7 @@ class GeminiPetWindow(QWidget):
                 )
             return
 
-        # Body-zone interactive reactions (head -> pat_head, cheek -> poke_cheek)
+        # Keep the existing clips for other poses and replacement skins.
         zone = "body"
         if pos_x is not None and pos_y is not None:
             center_x = self.width() / 2.0
@@ -1468,6 +1526,13 @@ class GeminiPetWindow(QWidget):
         self.user_config["lock_position"] = checked
         save_user_config(self.user_config)
 
+    def _toggle_follow_cursor(self, checked: bool) -> None:
+        self._follow_cursor = checked
+        self.user_config["follow_cursor"] = checked
+        save_user_config(self.user_config)
+        if not checked:
+            self.engine.set_cursor_offset(0.0, 0.0, cursor_rel=None, follow_cursor=False)
+
     def _copy_api_example(self) -> None:
         snippet = (
             f'Invoke-RestMethod -Uri "http://127.0.0.1:{self.port}/state" -Method Post '
@@ -1534,6 +1599,12 @@ class GeminiPetWindow(QWidget):
         lock_act.setChecked(self._lock_position)
         lock_act.triggered.connect(self._toggle_lock)
         menu.addAction(lock_act)
+
+        follow_cursor_act = QAction("鼠标追随", menu)
+        follow_cursor_act.setCheckable(True)
+        follow_cursor_act.setChecked(self._follow_cursor)
+        follow_cursor_act.triggered.connect(self._toggle_follow_cursor)
+        menu.addAction(follow_cursor_act)
 
         if self.quota_monitor is not None:
             quota_alert_act = QAction("额度与重置提醒", menu)

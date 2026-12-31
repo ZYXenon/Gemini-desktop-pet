@@ -39,6 +39,8 @@ from PySide6.QtWidgets import (
 TAB_ID = "daily_focus:main"
 _TIME_RE = re.compile(r"^\s*([01]?\d|2[0-3])[:：]([0-5]\d)\s+(.+)$")
 _MIME_TYPE = "application/x-gemi-rt-item"
+_RUN_SCROLL_FIXED_H = 140   # Fixed viewport (~2.5 cards) so long items never stretch or shrink the panel
+_TODO_SCROLL_FIXED_H = 82   # Fixed viewport (~1.5 cards) so long items never stretch or shrink the panel
 
 
 def _load_history_ui_module():
@@ -1438,7 +1440,8 @@ class _RunningTodoPanel(QWidget):
         r_input_row.addWidget(add_run_btn)
         r_lay.addLayout(r_input_row)
 
-        self._run_scroll = _make_scroll_area(140)
+        self._run_scroll = _make_scroll_area(_RUN_SCROLL_FIXED_H)
+        self._run_scroll.setFixedHeight(_RUN_SCROLL_FIXED_H)
         self._run_list_widget = QWidget()
         self._run_list_widget.setStyleSheet("background: transparent;")
         self._run_list_layout = QVBoxLayout(self._run_list_widget)
@@ -1498,7 +1501,8 @@ class _RunningTodoPanel(QWidget):
         t_input_row.addWidget(add_todo_btn)
         t_lay.addLayout(t_input_row)
 
-        self._todo_scroll = _make_scroll_area(195)
+        self._todo_scroll = _make_scroll_area(_TODO_SCROLL_FIXED_H)
+        self._todo_scroll.setFixedHeight(_TODO_SCROLL_FIXED_H)
         self._todo_list_widget = QWidget()
         self._todo_list_widget.setStyleSheet("background: transparent;")
         self._todo_list_layout = QVBoxLayout(self._todo_list_widget)
@@ -1715,8 +1719,7 @@ class _RunningTodoPanel(QWidget):
             empty = QLabel("暂无进行中的事，输入回车新建～")
             empty.setStyleSheet("color: #64748B; font-size: 11px; padding: 6px 2px; background: transparent;")
             self._run_list_layout.addWidget(empty)
-            self._run_scroll.setFixedHeight(36)
-            self._relayout_host()
+            self._run_list_layout.addStretch()
             return
 
         for item in items:
@@ -1774,9 +1777,6 @@ class _RunningTodoPanel(QWidget):
 
         self._run_list_layout.addStretch()
         self._run_list_layout.activate()
-        est_h = min(140, max(44, self._run_list_widget.sizeHint().height()))
-        self._run_scroll.setFixedHeight(est_h)
-        self._relayout_host()
 
     def refresh_ai_status(self) -> None:
         tasks = self._ctx.get_active_tasks()
@@ -1814,8 +1814,7 @@ class _RunningTodoPanel(QWidget):
             empty = QLabel("今天还没有 Todo，在上方输入回车添加～")
             empty.setStyleSheet("color: #64748B; font-size: 11px; padding: 6px 2px; background: transparent;")
             self._todo_list_layout.addWidget(empty)
-            self._todo_scroll.setFixedHeight(36)
-            self._relayout_host()
+            self._todo_list_layout.addStretch()
             return
 
         ordered = self._store.ordered_todos()
@@ -1892,9 +1891,6 @@ class _RunningTodoPanel(QWidget):
 
         self._todo_list_layout.addStretch()
         self._todo_list_layout.activate()
-        est_h = min(195, max(44, self._todo_list_widget.sizeHint().height()))
-        self._todo_scroll.setFixedHeight(est_h)
-        self._relayout_host()
 
     def refresh_done(self) -> None:
         while self._done_list_layout.count():

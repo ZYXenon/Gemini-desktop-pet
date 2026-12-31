@@ -12,6 +12,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 
 from gemini_pet.config import ASSETS_DIR, MANIFEST_PATH, SPRITE_CELL_SIZE, SPRITESHEET_PATH, SPRITES_DIR, STATE_ORDER, STATES
+from gemini_pet.gemi_rig import GemiRig
 
 
 @dataclass
@@ -94,11 +95,14 @@ class SpriteEngine:
         self._last_state = "idle"
         self._cursor_dx = 0.0  # -1..1 normalized offset from pet center
         self._cursor_dy = 0.0
+        self._cursor_rel: Optional[tuple[float, float]] = None
+        self._follow_cursor = True
         self._smooth_dx = 0.0
         self._smooth_dy = 0.0
         self._load_sprites()
 
     def _load_sprites(self) -> None:
+        idle_source = None
         # 1. Load multi-frame PNG sequence when available (assets/frames/<state>/)
         frames_root = ASSETS_DIR / "frames"
         if frames_root.exists():
@@ -115,6 +119,8 @@ class SpriteEngine:
                     if not pm.isNull():
                         frames.append(pm)
                 if frames:
+                    if state == "idle":
+                        idle_source = files[0]
                     self._animations[state] = frames
                     fps = 12.0
                     meta_path = sdir / "meta.json"
@@ -138,10 +144,14 @@ class SpriteEngine:
                 continue
             frames, fps = self._load_webp_frames(webp_path)
             if frames:
+                if state == "idle":
+                    idle_source = webp_path
                 self._animations[state] = frames
                 self._anim_fps[state] = fps
                 self._pixmaps[state] = frames[0]
                 self._dedicated_states.add(state)
+
+        self.rig = GemiRig.load(idle_source)
 
         # 3. Prefer individual high-res PNGs, fall back to packed spritesheet atlas
         for state in STATE_ORDER:
@@ -249,12 +259,27 @@ class SpriteEngine:
         self._dedicated_states.clear()
         self._load_sprites()
 
-    def set_cursor_offset(self, dx: float, dy: float) -> None:
+    def set_cursor_offset(
+        self,
+        dx: float,
+        dy: float,
+        *,
+        cursor_rel: Optional[tuple[float, float]] = None,
+        follow_cursor: bool = True,
+    ) -> None:
         self._cursor_dx = max(-1.0, min(1.0, dx))
         self._cursor_dy = max(-1.0, min(1.0, dy))
+        self._cursor_rel = cursor_rel
+        self._follow_cursor = bool(follow_cursor)
 
     def has_reaction(self, key: str) -> bool:
         return bool(self._reactions.get(key))
+
+    @property
+    def idle_rig(self) -> Optional[GemiRig]:
+        if self._mode == "loop" and self._current_state == "idle" and self._transition_age >= self._transition_duration:
+            return self.rig
+        return None
 
     @staticmethod
     def hit_zone(pos_x: float, pos_y: float, center_x: float, baseline_y: float, scale: float) -> str:
@@ -459,10 +484,24 @@ class SpriteEngine:
             int(self._display_accent.blue() + (target_accent.blue() - self._display_accent.blue()) * c_lerp),
         )
 
+        # Return to the neutral first frame before leaving the idle rig.
+        # Urgent task notifications still enter the state machine immediately.
+        rig = self.idle_rig
+        if self.rig:
+            self.rig.step(
+                dt,
+                self._cursor_dx,
+                self._cursor_dy,
+                bool(rig and state == "idle"),
+                cursor_rel=self._cursor_rel,
+                follow_cursor=self._follow_cursor,
+            )
+        settling = rig and rig.weight > 0 and state in ("thinking", "working", "sleeping")
+
         # Register new desired state
         if state != self._target_state:
             self._target_state = state
-            if self._mode == "loop":
+            if self._mode == "loop" and not settling:
                 self._begin_switch(state)
             elif self._mode == "unwind" and state == self._current_state:
                 # User/hook swung right back before unwind finished -> just resume smoothly!
@@ -470,7 +509,7 @@ class SpriteEngine:
             elif self._mode == "reaction" and state in ("waiting", "error") and not self._reaction_hold:
                 # Urgent alerts cut non-held reactions quickly once convenient
                 self._reaction_release_pending = True
-        elif self._mode == "loop" and self._current_state != self._target_state:
+        elif self._mode == "loop" and self._current_state != self._target_state and not settling:
             self._begin_switch(self._target_state)
 
         # Advance physical state machine
@@ -811,7 +850,9 @@ class SpriteEngine:
         painter.rotate(rot)
         painter.scale(sx, sy)
 
-        if self._mode == "reaction" and self._reaction_key in self._reactions:
+        if self.idle_rig:
+            self.idle_rig.paint(painter, target)
+        elif self._mode == "reaction" and self._reaction_key in self._reactions:
             rframes = self._reactions[self._reaction_key]
             rfps = self._reaction_fps.get(self._reaction_key, 12.0)
             ridx = min(len(rframes) - 1, int(max(0.0, self._reaction_clock) * rfps))
