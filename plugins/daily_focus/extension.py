@@ -24,7 +24,6 @@ from PySide6.QtCore import QMimeData, QPoint, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QDrag, QPainter
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -45,6 +44,7 @@ class _FocusState:
         self.path = path
         self.running: List[dict] = []
         self.todos: List[dict] = []
+        self.done: List[dict] = []
         self.ideas: List[dict] = []
         self.last_date: str = date.today().isoformat()
         self.load()
@@ -70,11 +70,32 @@ class _FocusState:
                             "created_at": float(raw.get("focus_updated_at") or time.time()),
                         }
                     ]
+            self.last_date = str(raw.get("last_date") or date.today().isoformat())
+            done = raw.get("done")
+            self.done = [d for d in done if isinstance(d, dict)] if isinstance(done, list) else []
             todos = raw.get("todos")
-            self.todos = [t for t in todos if isinstance(t, dict)] if isinstance(todos, list) else []
+            loaded_todos = [t for t in todos if isinstance(t, dict)] if isinstance(todos, list) else []
+            active_todos: List[dict] = []
+            migrated = False
+            for t in loaded_todos:
+                if t.get("done"):
+                    self.done.append(
+                        {
+                            "id": str(t.get("id") or uuid.uuid4().hex[:8]),
+                            "text": str(t.get("text") or "")[:80],
+                            "origin": "todo",
+                            "done_date": self.last_date,
+                            "due_hhmm": str(t.get("due_hhmm") or ""),
+                        }
+                    )
+                    migrated = True
+                else:
+                    active_todos.append(t)
+            self.todos = active_todos
             ideas = raw.get("ideas")
             self.ideas = [i for i in ideas if isinstance(i, dict)] if isinstance(ideas, list) else []
-            self.last_date = str(raw.get("last_date") or date.today().isoformat())
+            if migrated:
+                self.save()
         except Exception:
             pass
         self._rollover_if_needed()
@@ -83,8 +104,9 @@ class _FocusState:
         today = date.today().isoformat()
         if self.last_date == today:
             return False
-        # Drop yesterday's completed todos; carry over unchecked todos and all running items
+        # Drop yesterday's completed items; carry over unchecked todos and all running items
         self.todos = [t for t in self.todos if not t.get("done")]
+        self.done = [d for d in self.done if str(d.get("done_date") or "") >= today]
         self.last_date = today
         self.save()
         return True
@@ -95,6 +117,7 @@ class _FocusState:
             payload = {
                 "running": self.running,
                 "todos": self.todos,
+                "done": self.done,
                 "ideas": self.ideas,
                 "last_date": self.last_date,
             }
@@ -154,10 +177,80 @@ class _FocusState:
         return item
 
     def toggle_todo(self, todo_id: str, done: bool) -> None:
-        for t in self.todos:
-            if t.get("id") == todo_id:
-                t["done"] = bool(done)
-                break
+        if done:
+            self.complete_todo(todo_id)
+        else:
+            self.restore_done(todo_id)
+
+    def complete_running(self, item_id: str) -> Optional[dict]:
+        idx = next((i for i, r in enumerate(self.running) if r.get("id") == item_id), -1)
+        if idx < 0:
+            return None
+        src = self.running.pop(idx)
+        entry = {
+            "id": str(src.get("id") or uuid.uuid4().hex[:8]),
+            "text": str(src.get("text") or "")[:80],
+            "origin": "running",
+            "done_date": date.today().isoformat(),
+            "due_hhmm": str(src.get("due_hhmm") or ""),
+        }
+        self.done.insert(0, entry)
+        self.save()
+        return entry
+
+    def complete_todo(self, todo_id: str) -> Optional[dict]:
+        idx = next((i for i, t in enumerate(self.todos) if t.get("id") == todo_id), -1)
+        if idx < 0:
+            return None
+        src = self.todos.pop(idx)
+        entry = {
+            "id": str(src.get("id") or uuid.uuid4().hex[:8]),
+            "text": str(src.get("text") or "")[:80],
+            "origin": "todo",
+            "done_date": date.today().isoformat(),
+            "due_hhmm": str(src.get("due_hhmm") or ""),
+        }
+        self.done.insert(0, entry)
+        self.save()
+        return entry
+
+    def restore_done(self, item_id: str) -> Optional[str]:
+        idx = next((i for i, d in enumerate(self.done) if d.get("id") == item_id), -1)
+        if idx < 0:
+            return None
+        src = self.done.pop(idx)
+        origin = str(src.get("origin") or "todo")
+        if origin == "running":
+            item = {
+                "id": str(src.get("id") or uuid.uuid4().hex[:8]),
+                "text": str(src.get("text") or "")[:80],
+                "created_at": time.time(),
+            }
+            if src.get("due_hhmm"):
+                item["due_hhmm"] = str(src.get("due_hhmm"))
+            self.running.insert(0, item)
+            self.save()
+            return "running"
+        item = {
+            "id": str(src.get("id") or uuid.uuid4().hex[:8]),
+            "text": str(src.get("text") or "")[:80],
+            "done": False,
+            "due_hhmm": str(src.get("due_hhmm") or ""),
+            "reminded_date": "",
+            "created_date": date.today().isoformat(),
+        }
+        self.todos.insert(0, item)
+        self.save()
+        return "todo"
+
+    def delete_done(self, item_id: str) -> None:
+        self.done = [d for d in self.done if d.get("id") != item_id]
+        self.save()
+
+    def clear_done(self) -> None:
+        if not self.done:
+            return
+        self.done = []
         self.save()
 
     def delete_todo(self, todo_id: str) -> None:
@@ -409,6 +502,93 @@ class _DragGrip(QWidget):
         for cx in (2.5, 7.5):
             for cy in (2.5, 7.0, 11.5):
                 p.drawEllipse(QRectF(cx - 1.1, cy - 1.1, 2.2, 2.2))
+
+
+class _Chevron(QWidget):
+    """Crisp vector chevron for collapsible section headers."""
+
+    def __init__(self, expanded: bool = False, color_hex: str = "#94A3B8", parent=None) -> None:
+        super().__init__(parent)
+        self._expanded = expanded
+        self._color = QColor(color_hex)
+        self.setFixedSize(10, 10)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def set_expanded(self, expanded: bool) -> None:
+        if self._expanded != expanded:
+            self._expanded = expanded
+            self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        from PySide6.QtGui import QPen, QPolygonF
+        from PySide6.QtCore import QPointF
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(QPen(self._color, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        if self._expanded:
+            p.drawPolyline(QPolygonF([QPointF(2.0, 3.5), QPointF(5.0, 6.8), QPointF(8.0, 3.5)]))
+        else:
+            p.drawPolyline(QPolygonF([QPointF(3.5, 2.0), QPointF(6.8, 5.0), QPointF(3.5, 8.0)]))
+
+
+class _RoundCheck(QWidget):
+    """Crisp vector rounded checkbox with a real white checkmark when checked."""
+
+    clicked = Signal()
+
+    def __init__(
+        self,
+        checked: bool = False,
+        accent_hex: str = "#10B981",
+        border_hex: str = "#94A3B8",
+        size: int = 15,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._checked = checked
+        self._accent = QColor(accent_hex)
+        self._border = QColor(border_hex)
+        self._hover = False
+        self.setFixedSize(size, size)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        from PySide6.QtCore import QPointF
+        from PySide6.QtGui import QPen, QPolygonF
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(1.0, 1.0, self.width() - 2.0, self.height() - 2.0)
+        if self._checked:
+            p.setBrush(self._accent)
+            p.setPen(QPen(QColor("#E2E8F0") if self._hover else self._accent, 1.2))
+            p.drawRoundedRect(rect, 3.8, 3.8)
+            p.setPen(QPen(QColor("#FFFFFF"), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            w, h = float(self.width()), float(self.height())
+            p.drawPolyline(QPolygonF([QPointF(w * 0.25, h * 0.52), QPointF(w * 0.44, h * 0.71), QPointF(w * 0.76, h * 0.30)]))
+        else:
+            fill = QColor(self._accent.red(), self._accent.green(), self._accent.blue(), 42) if self._hover else QColor(15, 23, 42, 230)
+            p.setBrush(fill)
+            p.setPen(QPen(self._accent if self._hover else self._border, 1.4))
+            p.drawRoundedRect(rect, 3.8, 3.8)
 
 
 class _InlineEditLine(QLineEdit):
@@ -1083,6 +1263,7 @@ class _RunningTodoPanel(QWidget):
         self._on_roll_ideas = on_roll_ideas
         self._editing_running_id = ""
         self._editing_todo_id = ""
+        self._done_expanded = False
         self._build_ui()
         self.refresh_all()
 
@@ -1164,7 +1345,7 @@ class _RunningTodoPanel(QWidget):
         t_title.setStyleSheet("color: #6EE7B7; font-size: 12px; font-weight: 700; background: transparent; border: none;")
         t_head.addWidget(t_title)
         t_head.addStretch()
-        self._todo_count_lbl = QLabel("0/0")
+        self._todo_count_lbl = QLabel("0")
         self._todo_count_lbl.setStyleSheet("color: #94A3B8; font-size: 10px; background: transparent; border: none;")
         t_head.addWidget(self._todo_count_lbl)
         t_lay.addLayout(t_head)
@@ -1206,6 +1387,78 @@ class _RunningTodoPanel(QWidget):
         t_lay.addWidget(self._todo_scroll)
 
         root.addWidget(todo_box)
+
+        # --- Card 3: Collapsible Done group ---
+        done_box = QFrame()
+        done_box.setObjectName("doneBox")
+        done_box.setStyleSheet(
+            "QFrame#doneBox { background: rgba(15, 23, 42, 140);"
+            "border: 1px solid rgba(148, 163, 184, 55); border-radius: 9px; }"
+        )
+        d_lay = QVBoxLayout(done_box)
+        d_lay.setContentsMargins(10, 5, 8, 5)
+        d_lay.setSpacing(5)
+
+        d_head = QFrame()
+        d_head.setCursor(Qt.CursorShape.PointingHandCursor)
+        d_head.setFixedHeight(22)
+        d_head.setToolTip("点击展开 / 收起今日已完成任务")
+        d_head.setStyleSheet("background: transparent; border: none;")
+        dh_lay = QHBoxLayout(d_head)
+        dh_lay.setContentsMargins(0, 0, 0, 0)
+        dh_lay.setSpacing(6)
+
+        self._done_chevron = _Chevron(expanded=self._done_expanded, color_hex="#94A3B8")
+        dh_lay.addWidget(self._done_chevron, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        d_title = QLabel("Done")
+        d_title.setStyleSheet("color: #CBD5E1; font-size: 11px; font-weight: 700; background: transparent; border: none;")
+        d_title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        dh_lay.addWidget(d_title, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._done_count_lbl = QLabel("0")
+        self._done_count_lbl.setFixedHeight(16)
+        self._done_count_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._done_count_lbl.setStyleSheet(
+            "color: #94A3B8; background: rgba(51, 65, 85, 165);"
+            "border-radius: 5px; padding: 0px 5px; font-size: 10px; font-weight: 600;"
+        )
+        self._done_count_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        dh_lay.addWidget(self._done_count_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        dh_lay.addStretch()
+
+        self._done_clear_btn = QPushButton("清空")
+        self._done_clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._done_clear_btn.setFixedHeight(18)
+        self._done_clear_btn.setToolTip("清空 Done 分组中的所有已完成任务")
+        self._done_clear_btn.setStyleSheet(
+            "QPushButton { color: #94A3B8; background: transparent; border: none;"
+            "border-radius: 4px; padding: 0 5px; font-size: 10px; }"
+            "QPushButton:hover { color: #F87171; background: rgba(248, 113, 113, 28); }"
+        )
+        self._done_clear_btn.clicked.connect(lambda: (self._store.clear_done(), self.refresh_done()))
+        self._done_clear_btn.hide()
+        dh_lay.addWidget(self._done_clear_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        def _toggle_done_header(ev) -> None:
+            if ev.button() == Qt.MouseButton.LeftButton:
+                self._toggle_done_expanded()
+                ev.accept()
+
+        d_head.mouseReleaseEvent = _toggle_done_header
+        d_lay.addWidget(d_head)
+
+        self._done_scroll = _make_scroll_area(130)
+        self._done_list_widget = QWidget()
+        self._done_list_widget.setStyleSheet("background: transparent;")
+        self._done_list_layout = QVBoxLayout(self._done_list_widget)
+        self._done_list_layout.setContentsMargins(0, 2, 2, 2)
+        self._done_list_layout.setSpacing(4)
+        self._done_scroll.setWidget(self._done_list_widget)
+        self._done_scroll.hide()
+        d_lay.addWidget(self._done_scroll)
+
+        root.addWidget(done_box)
 
         # --- Humble corner Ideas jar drop-bar ---
         self._idea_bar = _IdeaJarBar()
@@ -1281,17 +1534,38 @@ class _RunningTodoPanel(QWidget):
         self._editing_todo_id = ""
         QTimer.singleShot(0, self.refresh_todos)
 
+    def _toggle_done_expanded(self) -> None:
+        self._done_expanded = not self._done_expanded
+        self._done_chevron.set_expanded(self._done_expanded)
+        self.refresh_done()
+
+    def _complete_running(self, item_id: str) -> None:
+        if self._store.complete_running(item_id) is not None:
+            QTimer.singleShot(0, self.refresh_all)
+
+    def _complete_todo(self, item_id: str) -> None:
+        if self._store.complete_todo(item_id) is not None:
+            QTimer.singleShot(0, self.refresh_all)
+
+    def _restore_done(self, item_id: str) -> None:
+        if self._store.restore_done(item_id) is not None:
+            QTimer.singleShot(0, self.refresh_all)
+
     def refresh_all(self) -> None:
         self.refresh_running()
         self.refresh_ai_status()
         self.refresh_todos()
+        self.refresh_done()
         self._idea_bar.set_count(len(self._store.ideas))
 
     def refresh_running(self) -> None:
         while self._run_list_layout.count():
             ch = self._run_list_layout.takeAt(0)
-            if ch.widget() is not None:
-                ch.widget().deleteLater()
+            w = ch.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
 
         items = self._store.running
         self._run_count_lbl.setText(str(len(items)))
@@ -1328,10 +1602,10 @@ class _RunningTodoPanel(QWidget):
             grip = _DragGrip("#64748B")
             r_lay.addWidget(grip, 0, Qt.AlignmentFlag.AlignVCenter)
 
-            dot = QLabel("●")
-            dot.setStyleSheet("color: #818CF8; font-size: 9px; background: transparent; border: none;")
-            dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-            r_lay.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
+            cb = _RoundCheck(checked=False, accent_hex="#6366F1", border_hex="#818CF8", size=15)
+            cb.setToolTip("完成并移入 Done")
+            cb.clicked.connect(lambda _id=rid: self._complete_running(_id))
+            r_lay.addWidget(cb, 0, Qt.AlignmentFlag.AlignVCenter)
 
             if is_editing:
                 ed = _InlineEditLine(text, border_hex="#818CF8")
@@ -1348,7 +1622,7 @@ class _RunningTodoPanel(QWidget):
             del_btn = QPushButton("×")
             del_btn.setFixedSize(20, 20)
             del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            del_btn.setToolTip("完成并移除")
+            del_btn.setToolTip("直接删除（不放入 Done）")
             del_btn.setStyleSheet(
                 "QPushButton { color: #94A3B8; background: transparent; border: none; font-size: 14px; }"
                 "QPushButton:hover { color: #F87171; }"
@@ -1359,7 +1633,8 @@ class _RunningTodoPanel(QWidget):
             self._run_list_layout.addWidget(row)
 
         self._run_list_layout.addStretch()
-        est_h = min(140, max(44, len(items) * 38 + 6))
+        self._run_list_layout.activate()
+        est_h = min(140, max(44, self._run_list_widget.sizeHint().height()))
         self._run_scroll.setFixedHeight(est_h)
         self._relayout_host()
 
@@ -1385,13 +1660,15 @@ class _RunningTodoPanel(QWidget):
     def refresh_todos(self) -> None:
         while self._todo_list_layout.count():
             ch = self._todo_list_layout.takeAt(0)
-            if ch.widget() is not None:
-                ch.widget().deleteLater()
+            w = ch.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
 
         today = date.today().isoformat()
         todos = self._store.todos
-        done_cnt = sum(1 for t in todos if t.get("done"))
-        self._todo_count_lbl.setText(f"{done_cnt}/{len(todos)}")
+        self._todo_count_lbl.setText(str(len(todos)))
 
         if not todos:
             empty = QLabel("今天还没有 Todo，在上方输入回车添加～")
@@ -1425,17 +1702,10 @@ class _RunningTodoPanel(QWidget):
             grip = _DragGrip("#475569")
             r_lay.addWidget(grip, 0, Qt.AlignmentFlag.AlignVCenter)
 
-            cb = QCheckBox()
-            cb.setChecked(is_done)
-            cb.setCursor(Qt.CursorShape.PointingHandCursor)
-            cb.setStyleSheet(
-                "QCheckBox::indicator { width: 15px; height: 15px; border-radius: 4px; "
-                "border: 1.5px solid rgba(148, 163, 184, 155); background: rgba(15, 23, 42, 230); }"
-                "QCheckBox::indicator:hover { border-color: #34D399; }"
-                "QCheckBox::indicator:checked { background: #10B981; border-color: #10B981; }"
-            )
-            cb.toggled.connect(lambda checked, _id=tid: (self._store.toggle_todo(_id, checked), self.refresh_todos()))
-            r_lay.addWidget(cb, 0, Qt.AlignmentFlag.AlignTop)
+            cb = _RoundCheck(checked=False, accent_hex="#10B981", border_hex="#94A3B8", size=15)
+            cb.setToolTip("完成并移入 Done")
+            cb.clicked.connect(lambda _id=tid: self._complete_todo(_id))
+            r_lay.addWidget(cb, 0, Qt.AlignmentFlag.AlignVCenter)
 
             if is_editing:
                 seed = f"{due} {text}" if due else text
@@ -1470,6 +1740,7 @@ class _RunningTodoPanel(QWidget):
             del_btn = QPushButton("×")
             del_btn.setFixedSize(20, 20)
             del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            del_btn.setToolTip("直接删除（不放入 Done）")
             del_btn.setStyleSheet(
                 "QPushButton { color: #64748B; background: transparent; border: none; font-size: 14px; }"
                 "QPushButton:hover { color: #F87171; }"
@@ -1480,8 +1751,110 @@ class _RunningTodoPanel(QWidget):
             self._todo_list_layout.addWidget(row)
 
         self._todo_list_layout.addStretch()
-        est_h = min(195, max(44, len(ordered) * 38 + 6))
+        self._todo_list_layout.activate()
+        est_h = min(195, max(44, self._todo_list_widget.sizeHint().height()))
         self._todo_scroll.setFixedHeight(est_h)
+        self._relayout_host()
+
+    def refresh_done(self) -> None:
+        while self._done_list_layout.count():
+            ch = self._done_list_layout.takeAt(0)
+            w = ch.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+        done_items = self._store.done
+        count = len(done_items)
+        self._done_count_lbl.setText(str(count))
+        if count > 0:
+            self._done_count_lbl.setStyleSheet(
+                "color: #6EE7B7; background: rgba(6, 95, 70, 145);"
+                "border-radius: 5px; padding: 0px 5px; font-size: 10px; font-weight: 600;"
+            )
+        else:
+            self._done_count_lbl.setStyleSheet(
+                "color: #94A3B8; background: rgba(51, 65, 85, 165);"
+                "border-radius: 5px; padding: 0px 5px; font-size: 10px; font-weight: 600;"
+            )
+        self._done_clear_btn.setVisible(count > 0)
+        self._done_chevron.set_expanded(self._done_expanded)
+
+        if not self._done_expanded:
+            self._done_scroll.hide()
+            self._relayout_host()
+            return
+
+        if not done_items:
+            empty = QLabel("还没有已完成的任务～")
+            empty.setStyleSheet("color: #64748B; font-size: 11px; padding: 5px 2px; background: transparent;")
+            self._done_list_layout.addWidget(empty)
+            self._done_scroll.setFixedHeight(32)
+            self._done_scroll.show()
+            self._relayout_host()
+            return
+
+        for item in done_items:
+            did = str(item.get("id") or "")
+            text = str(item.get("text") or "")
+            origin = str(item.get("origin") or "todo")
+            is_run = origin == "running"
+
+            row = QFrame()
+            row.setStyleSheet("QFrame { background: rgba(15, 23, 42, 130); border: none; border-radius: 6px; }")
+            r_lay = QHBoxLayout(row)
+            r_lay.setContentsMargins(7, 5, 5, 5)
+            r_lay.setSpacing(6)
+
+            chk_bg = "#6366F1" if is_run else "#10B981"
+            cb = _RoundCheck(checked=True, accent_hex=chk_bg, border_hex=chk_bg, size=15)
+            cb.setToolTip("取消勾选以恢复到 Running" if is_run else "取消勾选以恢复到 Todo")
+            cb.clicked.connect(lambda _id=did: self._restore_done(_id))
+            r_lay.addWidget(cb, 0, Qt.AlignmentFlag.AlignVCenter)
+
+            badge = QLabel("R" if is_run else "T")
+            badge.setFixedSize(15, 15)
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            badge.setToolTip("原属于 Running" if is_run else "原属于 Todo")
+            if is_run:
+                badge.setStyleSheet(
+                    "color: #C7D2FE; background: rgba(67, 56, 202, 145);"
+                    "border-radius: 4px; font-size: 9px; font-weight: 700;"
+                )
+            else:
+                badge.setStyleSheet(
+                    "color: #A7F3D0; background: rgba(6, 95, 70, 145);"
+                    "border-radius: 4px; font-size: 9px; font-weight: 700;"
+                )
+            r_lay.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
+
+            lbl = QLabel(text)
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet(
+                "color: #64748B; font-size: 11px; background: transparent; border: none;"
+                "text-decoration: line-through;"
+            )
+            r_lay.addWidget(lbl, 1)
+
+            del_btn = QPushButton("×")
+            del_btn.setFixedSize(18, 18)
+            del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            del_btn.setToolTip("永久删除")
+            del_btn.setStyleSheet(
+                "QPushButton { color: #64748B; background: transparent; border: none; font-size: 13px; }"
+                "QPushButton:hover { color: #F87171; }"
+            )
+            del_btn.clicked.connect(lambda _=False, _id=did: (self._store.delete_done(_id), self.refresh_done()))
+            r_lay.addWidget(del_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+            self._done_list_layout.addWidget(row)
+
+        self._done_list_layout.addStretch()
+        self._done_list_layout.activate()
+        est_h = min(130, max(36, self._done_list_widget.sizeHint().height()))
+        self._done_scroll.setFixedHeight(est_h)
+        self._done_scroll.show()
         self._relayout_host()
 
 
