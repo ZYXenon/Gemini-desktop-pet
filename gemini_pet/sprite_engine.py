@@ -30,7 +30,7 @@ class Particle:
 
 
 TRANSITION_KEYS = ("idle_to_sleeping", "sleeping_to_idle")
-REACTION_KEYS = ("pat_head", "poke_cheek", "dangle")
+REACTION_KEYS = ("pat_head", "poke_cheek")
 
 
 def draw_four_point_star(painter: QPainter, cx: float, cy: float, radius: float, color: QColor, rotation_deg: float = 0.0) -> None:
@@ -188,7 +188,7 @@ class SpriteEngine:
                 self._transitions[key] = loaded_frames
                 self._transition_fps[key] = max(4.0, min(60.0, loaded_fps))
 
-        # 5. Load interactive one-shot/hold reaction clips (pat_head / poke_cheek / dangle)
+        # 5. Load interactive one-shot reaction clips (pat_head / poke_cheek)
         for key in REACTION_KEYS:
             loaded_frames = []
             loaded_fps = 12.0
@@ -272,7 +272,7 @@ class SpriteEngine:
         return "body"
 
     def trigger_reaction(self, key: str, hold: bool = False) -> bool:
-        """Play a real frame-by-frame reaction clip ('pat_head' / 'poke_cheek' / 'dangle').
+        """Play a real frame-by-frame reaction clip ('pat_head' / 'poke_cheek').
 
         Returns True if the dedicated clip started; False if missing (caller falls back to trigger_pat).
         """
@@ -280,9 +280,8 @@ class SpriteEngine:
         if not frames:
             return False
         # Do not interrupt sleeping with head-pat/poke; sleeping click wakes up naturally first
-        if self._current_state == "sleeping" and key != "dangle":
+        if self._current_state == "sleeping":
             return False
-        # Already playing the same held dangle clip -> just keep holding
         if self._mode == "reaction" and self._reaction_key == key and hold:
             self._reaction_hold = True
             self._reaction_release_pending = False

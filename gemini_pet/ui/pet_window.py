@@ -1143,9 +1143,7 @@ class GeminiPetWindow(QWidget):
         if self._dragging and not self._lock_position:
             delta = event.globalPosition().toPoint() - self._drag_offset - self.frameGeometry().topLeft()
             if delta.manhattanLength() > 3:
-                if not self._drag_moved:
-                    self._drag_moved = True
-                    self.engine.trigger_reaction("dangle", hold=True)
+                self._drag_moved = True
             self.move(event.globalPosition().toPoint() - self._drag_offset)
             if self.bubble.isVisible():
                 self.bubble.reposition(self._anchor_top_center())
@@ -1162,7 +1160,6 @@ class GeminiPetWindow(QWidget):
             self._dragging = False
             self.setCursor(Qt.CursorShape.OpenHandCursor if not self._lock_position else Qt.CursorShape.PointingHandCursor)
             if self._drag_moved:
-                self.engine.release_reaction("dangle")
                 self._clamp_to_screen()
                 self._save_position()
                 if self.bubble.isVisible():
