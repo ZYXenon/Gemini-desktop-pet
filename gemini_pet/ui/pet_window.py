@@ -1143,7 +1143,9 @@ class GeminiPetWindow(QWidget):
         if self._dragging and not self._lock_position:
             delta = event.globalPosition().toPoint() - self._drag_offset - self.frameGeometry().topLeft()
             if delta.manhattanLength() > 3:
-                self._drag_moved = True
+                if not self._drag_moved:
+                    self._drag_moved = True
+                    self.engine.trigger_reaction("dangle", hold=True)
             self.move(event.globalPosition().toPoint() - self._drag_offset)
             if self.bubble.isVisible():
                 self.bubble.reposition(self._anchor_top_center())
@@ -1160,6 +1162,7 @@ class GeminiPetWindow(QWidget):
             self._dragging = False
             self.setCursor(Qt.CursorShape.OpenHandCursor if not self._lock_position else Qt.CursorShape.PointingHandCursor)
             if self._drag_moved:
+                self.engine.release_reaction("dangle")
                 self._clamp_to_screen()
                 self._save_position()
                 if self.bubble.isVisible():
@@ -1169,7 +1172,8 @@ class GeminiPetWindow(QWidget):
                 if self.approval_card.isVisible():
                     self.approval_card.position_near(self.frameGeometry())
             else:
-                self._on_pet_clicked()
+                pos = event.position()
+                self._on_pet_clicked(pos.x(), pos.y())
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -1181,21 +1185,40 @@ class GeminiPetWindow(QWidget):
             return
         super().mouseDoubleClickEvent(event)
 
-    def _on_pet_clicked(self) -> None:
-        self.engine.trigger_pat()
+    def _on_pet_clicked(self, pos_x: Optional[float] = None, pos_y: Optional[float] = None) -> None:
         resolved = self.store.resolve()
         if resolved.state in ("waiting", "error", "completed"):
+            self.engine.trigger_pat()
             self.store.dismiss_current_alert()
             self.bubble.hide()
             self._sync_state()
-        elif resolved.state == "sleeping":
+            return
+        if resolved.state == "sleeping":
+            self.engine.trigger_pat()
             self.store.wake_up()
             self._sync_state()
             if self._show_bubbles:
                 self.bubble.show_message(
                     "idle", "唔…我醒啦，随时准备待命！", "Gemi", 0, self._anchor_top_center(), 3000
                 )
-        elif resolved.active_tasks and self._show_bubbles:
+            return
+
+        # Body-zone interactive reactions (head -> pat_head, cheek -> poke_cheek)
+        zone = "body"
+        if pos_x is not None and pos_y is not None:
+            center_x = self.width() / 2.0
+            baseline_y = self.height() - 20.0 * self._scale
+            zone = self.engine.hit_zone(pos_x, pos_y, center_x, baseline_y, self._scale)
+
+        played = False
+        if zone == "head":
+            played = self.engine.trigger_reaction("pat_head", hold=False)
+        elif zone == "cheek":
+            played = self.engine.trigger_reaction("poke_cheek", hold=False)
+        if not played:
+            self.engine.trigger_pat()
+
+        if resolved.active_tasks and self._show_bubbles:
             self.bubble.show_message(
                 resolved.state,
                 resolved.message,

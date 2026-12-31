@@ -30,6 +30,7 @@ class Particle:
 
 
 TRANSITION_KEYS = ("idle_to_sleeping", "sleeping_to_idle")
+REACTION_KEYS = ("pat_head", "poke_cheek", "dangle")
 
 
 def draw_four_point_star(painter: QPainter, cx: float, cy: float, radius: float, color: QColor, rotation_deg: float = 0.0) -> None:
@@ -61,14 +62,20 @@ class SpriteEngine:
         self._anim_fps: Dict[str, float] = {}
         self._transitions: Dict[str, List[QPixmap]] = {}
         self._transition_fps: Dict[str, float] = {}
+        self._reactions: Dict[str, List[QPixmap]] = {}
+        self._reaction_fps: Dict[str, float] = {}
 
-        # Physical animation state machine (zero-ghost return-to-neutral + bridge clips!)
+        # Physical animation state machine (zero-ghost return-to-neutral + bridge/reaction clips!)
         self._current_state: str = "idle"
         self._target_state: str = "idle"
-        self._mode: str = "loop"  # "loop" | "unwind" | "bridge"
+        self._mode: str = "loop"  # "loop" | "unwind" | "bridge" | "reaction"
         self._unwind_dir: float = 1.0
         self._bridge_key: str = ""
         self._bridge_clock: float = 0.0
+        self._reaction_key: str = ""
+        self._reaction_clock: float = 0.0
+        self._reaction_hold: bool = False
+        self._reaction_release_pending: bool = False
         self._anim_clock: float = 0.0
 
         # Subtle fallback cross-fade only used if a bridge clip is unavailable
@@ -181,6 +188,31 @@ class SpriteEngine:
                 self._transitions[key] = loaded_frames
                 self._transition_fps[key] = max(4.0, min(60.0, loaded_fps))
 
+        # 5. Load interactive one-shot/hold reaction clips (pat_head / poke_cheek / dangle)
+        for key in REACTION_KEYS:
+            loaded_frames = []
+            loaded_fps = 12.0
+            sdir = frames_root / key
+            if sdir.is_dir():
+                files = sorted(sdir.glob("frame_*.png"))
+                for fp in files:
+                    pm = QPixmap(str(fp))
+                    if not pm.isNull():
+                        loaded_frames.append(pm)
+                meta_path = sdir / "meta.json"
+                if meta_path.exists():
+                    try:
+                        loaded_fps = float(json.loads(meta_path.read_text(encoding="utf-8")).get("fps", 12.0) or 12.0)
+                    except Exception:
+                        loaded_fps = 12.0
+            if not loaded_frames:
+                webp_path = SPRITES_DIR / f"{key}_anim.webp"
+                if webp_path.exists():
+                    loaded_frames, loaded_fps = self._load_webp_frames(webp_path)
+            if loaded_frames:
+                self._reactions[key] = loaded_frames
+                self._reaction_fps[key] = max(4.0, min(60.0, loaded_fps))
+
     @staticmethod
     def _load_webp_frames(path) -> tuple[List[QPixmap], float]:
         frames: List[QPixmap] = []
@@ -212,12 +244,91 @@ class SpriteEngine:
         self._anim_fps.clear()
         self._transitions.clear()
         self._transition_fps.clear()
+        self._reactions.clear()
+        self._reaction_fps.clear()
         self._dedicated_states.clear()
         self._load_sprites()
 
     def set_cursor_offset(self, dx: float, dy: float) -> None:
         self._cursor_dx = max(-1.0, min(1.0, dx))
         self._cursor_dy = max(-1.0, min(1.0, dy))
+
+    def has_reaction(self, key: str) -> bool:
+        return bool(self._reactions.get(key))
+
+    @staticmethod
+    def hit_zone(pos_x: float, pos_y: float, center_x: float, baseline_y: float, scale: float) -> str:
+        """Map window-local pointer coordinates into normalized character zone: 'head' | 'cheek' | 'body'."""
+        sprite_size = 196.0 * max(scale, 0.25)
+        left = center_x - sprite_size / 2.0
+        top = baseline_y - sprite_size + 14.0 * scale
+        u = (pos_x - left) / sprite_size
+        v = (pos_y - top) / sprite_size
+        # Calibrated against idle_anim.webp bbox x=[0.206, 0.794], y=[0.068, 0.930]
+        if 0.22 <= u <= 0.78 and 0.05 <= v <= 0.34:
+            return "head"
+        if 0.26 <= u <= 0.74 and 0.34 < v <= 0.52:
+            return "cheek"
+        return "body"
+
+    def trigger_reaction(self, key: str, hold: bool = False) -> bool:
+        """Play a real frame-by-frame reaction clip ('pat_head' / 'poke_cheek' / 'dangle').
+
+        Returns True if the dedicated clip started; False if missing (caller falls back to trigger_pat).
+        """
+        frames = self._reactions.get(key)
+        if not frames:
+            return False
+        # Do not interrupt sleeping with head-pat/poke; sleeping click wakes up naturally first
+        if self._current_state == "sleeping" and key != "dangle":
+            return False
+        # Already playing the same held dangle clip -> just keep holding
+        if self._mode == "reaction" and self._reaction_key == key and hold:
+            self._reaction_hold = True
+            self._reaction_release_pending = False
+            return True
+
+        self._mode = "reaction"
+        self._reaction_key = key
+        self._reaction_clock = 0.0
+        self._reaction_hold = bool(hold)
+        self._reaction_release_pending = False
+
+        if key == "pat_head":
+            self._spawn_zone_sparkles(y_offset=-62.0, count=6, colors=["#FBBF24", "#F472B6", "#A78BFA"])
+        elif key == "poke_cheek":
+            self._spawn_zone_sparkles(y_offset=-36.0, count=4, colors=["#FB7185", "#F9A8D4", "#FDE68A"])
+        return True
+
+    def release_reaction(self, key: str = "") -> None:
+        """Release a held reaction (e.g. drop from dangle) so the clip lands cleanly back on idle."""
+        if self._mode != "reaction":
+            return
+        if key and self._reaction_key != key:
+            return
+        self._reaction_hold = False
+        self._reaction_release_pending = True
+
+    def _spawn_zone_sparkles(self, y_offset: float, count: int, colors: List[str]) -> None:
+        qcols = [QColor(c) for c in colors]
+        for _ in range(count):
+            angle = random.uniform(-math.pi * 0.9, -math.pi * 0.1)
+            speed = random.uniform(32, 68)
+            self._particles.append(
+                Particle(
+                    kind="sparkle",
+                    x=random.uniform(-26, 26),
+                    y=y_offset + random.uniform(-10, 10),
+                    vx=math.cos(angle) * speed,
+                    vy=math.sin(angle) * speed,
+                    size=random.uniform(4.5, 8.0),
+                    age=0.0,
+                    life=random.uniform(0.5, 0.85),
+                    color=random.choice(qcols),
+                    rotation=random.uniform(0, 90),
+                    vrot=random.uniform(-110, 110),
+                )
+            )
 
     def trigger_pat(self) -> None:
         """Play a cheerful squish-and-bounce burst when user clicks/pats the pet."""
@@ -357,11 +468,40 @@ class SpriteEngine:
             elif self._mode == "unwind" and state == self._current_state:
                 # User/hook swung right back before unwind finished -> just resume smoothly!
                 self._mode = "loop"
+            elif self._mode == "reaction" and state in ("waiting", "error") and not self._reaction_hold:
+                # Urgent alerts cut non-held reactions quickly once convenient
+                self._reaction_release_pending = True
         elif self._mode == "loop" and self._current_state != self._target_state:
             self._begin_switch(self._target_state)
 
         # Advance physical state machine
-        if self._mode == "bridge":
+        if self._mode == "reaction":
+            rframes = self._reactions.get(self._reaction_key, [])
+            rfps = self._reaction_fps.get(self._reaction_key, 12.0)
+            rdur = len(rframes) / max(rfps, 1.0) if rframes else 0.0
+            if not rframes or rdur <= 0.0:
+                self._mode = "loop"
+            else:
+                self._reaction_clock += dt
+                # While user actively drags Gemi, gently loop the mid-air dangle segment
+                if self._reaction_hold:
+                    loop_start = rdur * 0.22
+                    loop_end = rdur * 0.72
+                    if self._reaction_clock >= loop_end and loop_end > loop_start:
+                        span = loop_end - loop_start
+                        self._reaction_clock = loop_start + ((self._reaction_clock - loop_start) % span)
+                elif self._reaction_clock >= rdur:
+                    # Clip ended cleanly on neutral idle.jpg -> resume target state seamlessly!
+                    self._reaction_key = ""
+                    self._reaction_clock = 0.0
+                    self._reaction_release_pending = False
+                    self._current_state = "idle"
+                    self._anim_clock = 0.0
+                    self._mode = "loop"
+                    if self._target_state != "idle":
+                        self._begin_switch(self._target_state)
+
+        elif self._mode == "bridge":
             bframes = self._transitions.get(self._bridge_key, [])
             bfps = self._transition_fps.get(self._bridge_key, 12.0)
             bdur = len(bframes) / max(bfps, 1.0) if bframes else 0.0
@@ -636,15 +776,15 @@ class SpriteEngine:
         render_state = self._current_state
         sprite_size = 196.0 * scale
         target = QRectF(-sprite_size / 2, -sprite_size + 14.0 * scale, sprite_size, sprite_size)
-        has_dedicated_loop = (render_state in self._animations) or (self._mode == "bridge")
+        has_dedicated_loop = (render_state in self._animations) or (self._mode in ("bridge", "reaction"))
 
         if has_dedicated_loop:
-            ox = self._smooth_dx * 3.0 * scale
+            ox = self._smooth_dx * (1.2 if self._mode == "reaction" else 3.0) * scale
             oy = 0.0
             sx = 1.0
             sy = 1.0
-            rot = self._smooth_dx * 1.6
-            if self._pat_timer > 0.0:
+            rot = self._smooth_dx * (0.6 if self._mode == "reaction" else 1.6)
+            if self._pat_timer > 0.0 and self._mode != "reaction":
                 p = 1.0 - (self._pat_timer / self._pat_duration)
                 bounce = math.sin(p * math.pi * 2.0) * (1.0 - p)
                 oy -= abs(math.sin(p * math.pi)) * 10.0 * scale
@@ -672,7 +812,14 @@ class SpriteEngine:
         painter.rotate(rot)
         painter.scale(sx, sy)
 
-        if self._mode == "bridge" and self._bridge_key in self._transitions:
+        if self._mode == "reaction" and self._reaction_key in self._reactions:
+            rframes = self._reactions[self._reaction_key]
+            rfps = self._reaction_fps.get(self._reaction_key, 12.0)
+            ridx = min(len(rframes) - 1, int(max(0.0, self._reaction_clock) * rfps))
+            rpm = rframes[ridx]
+            if rpm is not None and not rpm.isNull():
+                painter.drawPixmap(target, rpm, QRectF(rpm.rect()))
+        elif self._mode == "bridge" and self._bridge_key in self._transitions:
             bframes = self._transitions[self._bridge_key]
             bfps = self._transition_fps.get(self._bridge_key, 12.0)
             bidx = min(len(bframes) - 1, int(max(0.0, self._bridge_clock) * bfps))
