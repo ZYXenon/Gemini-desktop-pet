@@ -24,6 +24,7 @@ from PySide6.QtCore import QDate, QPoint, QRectF, QTime, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QCursor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
+    QCalendarWidget,
     QCheckBox,
     QDateEdit,
     QDialog,
@@ -566,6 +567,57 @@ _PICKER_CSS = (
 )
 
 
+_CALENDAR_POPUP_CSS = (
+    "QCalendarWidget QWidget { background: #181C2E; color: #E2E8F0; alternate-background-color: #1E243B; }"
+    "QCalendarWidget QWidget#qt_calendar_navigationbar { background: #312E81; padding: 2px 4px; }"
+    "QCalendarWidget QToolButton { color: #F8FAFC; background: transparent; border: none;"
+    "border-radius: 4px; padding: 2px 6px; font-size: 11px; font-weight: 600; }"
+    "QCalendarWidget QToolButton:hover { background: rgba(99, 102, 241, 180); }"
+    "QCalendarWidget QToolButton::menu-indicator { image: none; width: 0px; }"
+    "QCalendarWidget QMenu { background: #181C2E; color: #F8FAFC; border: 1px solid #4338CA; }"
+    "QCalendarWidget QSpinBox { color: #F8FAFC; background: #0F172A; border: 1px solid #4338CA; border-radius: 3px; }"
+    "QCalendarWidget QAbstractItemView:enabled { background: #14192B; color: #E2E8F0;"
+    "selection-background-color: #4F46E5; selection-color: #FFFFFF; font-size: 11px; outline: 0; }"
+    "QCalendarWidget QAbstractItemView:disabled { color: #475569; }"
+)
+
+
+def _style_date_popup(date_edit: QDateEdit) -> None:
+    """Fix elided '...' weekday headers and apply matching dark theme to QDateEdit popup."""
+    cal = date_edit.calendarWidget()
+    if cal is None:
+        return
+    cal.setGridVisible(False)
+    cal.setVerticalHeaderFormat(QCalendarWidget.VerticalHeaderFormat.NoVerticalHeader)
+    cal.setHorizontalHeaderFormat(QCalendarWidget.HorizontalHeaderFormat.SingleLetterDayNames)
+    cal.setMinimumSize(256, 212)
+    cal.setStyleSheet(_CALENDAR_POPUP_CSS)
+    from PySide6.QtGui import QTextCharFormat
+
+    # Softly tint weekend columns (Sat/Sun) in rose instead of glaring red
+    wknd_fmt = QTextCharFormat()
+    wknd_fmt.setForeground(QColor("#FDA4AF"))
+    cal.setWeekdayTextFormat(Qt.DayOfWeek.Saturday, wknd_fmt)
+    cal.setWeekdayTextFormat(Qt.DayOfWeek.Sunday, wknd_fmt)
+    hdr_fmt = QTextCharFormat()
+    hdr_fmt.setForeground(QColor("#94A3B8"))
+    hdr_fmt.setBackground(QColor("#1E243B"))
+    cal.setHeaderTextFormat(hdr_fmt)
+    from PySide6.QtGui import QIcon
+    from PySide6.QtWidgets import QToolButton
+
+    for obj_name, glyph in (("qt_calendar_prevmonth", "‹"), ("qt_calendar_nextmonth", "›")):
+        tb = cal.findChild(QToolButton, obj_name)
+        if tb is not None:
+            tb.setIcon(QIcon())
+            tb.setText(glyph)
+            tb.setStyleSheet(
+                "QToolButton { color: #F8FAFC; background: transparent; border: none;"
+                "border-radius: 4px; padding: 0px 8px; font-size: 16px; font-weight: 700; }"
+                "QToolButton:hover { background: rgba(99, 102, 241, 180); }"
+            )
+
+
 def _show_event_context_menu(
     parent: QWidget,
     global_pos: QPoint,
@@ -667,6 +719,7 @@ class _EventEditDialog(QDialog):
         except ValueError:
             pd = date.today()
         self.date_edit.setDate(QDate(pd.year, pd.month, pd.day))
+        _style_date_popup(self.date_edit)
         dt_row.addWidget(self.date_edit)
 
         st_raw = str(self._event.get("start") or "")
@@ -1392,6 +1445,7 @@ class _CalendarWindow(QWidget):
         self.date_edit.setFixedWidth(74)
         self.date_edit.setDate(QDate(self._selected.year, self._selected.month, self._selected.day))
         self.date_edit.setStyleSheet(picker_css)
+        _style_date_popup(self.date_edit)
         dt_row.addWidget(self.date_edit)
 
         self.allday_cb = QCheckBox("整天")
@@ -1409,7 +1463,7 @@ class _CalendarWindow(QWidget):
         self.start_edit = QTimeEdit(QTime(9, 0))
         self.start_edit.setDisplayFormat("HH:mm")
         self.start_edit.setFixedHeight(23)
-        self.start_edit.setFixedWidth(56)
+        self.start_edit.setFixedWidth(68)
         self.start_edit.setStyleSheet(picker_css)
         self.start_edit.setEnabled(False)
         self.start_edit.timeChanged.connect(self._sync_end_time_min)
@@ -1422,7 +1476,7 @@ class _CalendarWindow(QWidget):
         self.end_edit = QTimeEdit(QTime(10, 0))
         self.end_edit.setDisplayFormat("HH:mm")
         self.end_edit.setFixedHeight(23)
-        self.end_edit.setFixedWidth(56)
+        self.end_edit.setFixedWidth(68)
         self.end_edit.setStyleSheet(picker_css)
         self.end_edit.setEnabled(False)
         dt_row.addWidget(self.end_edit)
