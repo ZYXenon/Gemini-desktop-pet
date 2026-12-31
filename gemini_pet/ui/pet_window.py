@@ -621,15 +621,19 @@ class ControlPopover(QWidget):
             if ob5:
                 cd5 = format_countdown(ob5.reset_ts)
                 clk5 = format_local_clock(ob5.reset_ts)
-                col5 = "#34D399" if cd5 == "已到重置时间" else "#94A3B8"
-                tail5 = f"{cd5} ({clk5})" if clk5 and cd5 != "已到重置时间" else cd5
-                parts.append(f"<span style='color:{col5}'>5h {ob5.percent}% · {tail5}</span>")
+                if cd5 == "已到重置时间":
+                    parts.append("<span style='color:#34D399'>5h 预计 100% · 已到重置时间</span>")
+                else:
+                    tail5 = f"{cd5} ({clk5})" if clk5 else cd5
+                    parts.append(f"<span style='color:#94A3B8'>5h {ob5.percent}% · {tail5}</span>")
             if obw:
                 cdw = format_countdown(obw.reset_ts)
                 clkw = format_local_clock(obw.reset_ts)
-                colw = "#34D399" if cdw == "已到重置时间" else "#94A3B8"
-                tailw = f"{cdw} ({clkw})" if clkw and cdw != "已到重置时间" else cdw
-                parts.append(f"<span style='color:{colw}'>周 {obw.percent}% · {tailw}</span>")
+                if cdw == "已到重置时间":
+                    parts.append("<span style='color:#34D399'>周 预计 100% · 已到重置时间</span>")
+                else:
+                    tailw = f"{cdw} ({clkw})" if clkw else cdw
+                    parts.append(f"<span style='color:#94A3B8'>周 {obw.percent}% · {tailw}</span>")
             if parts:
                 self._q_other_lbl.setText(f"<span style='color:#CBD5E1'>{other_lbl} 快照</span><br>" + "<br>".join(parts))
             else:
