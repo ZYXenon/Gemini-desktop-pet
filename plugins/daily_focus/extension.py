@@ -11,9 +11,11 @@ PLUGIN_NAME = "Running & Todo"
 PLUGIN_DESC = "记录多个正在做的事 (Running) 与每日待办 / 定时提醒 (Todo)"
 DEFAULT_ENABLED = True
 
+import importlib.util
 import json
 import random
 import re
+import sys
 import time
 import uuid
 from datetime import date, datetime
@@ -39,17 +41,47 @@ _TIME_RE = re.compile(r"^\s*([01]?\d|2[0-3])[:：]([0-5]\d)\s+(.+)$")
 _MIME_TYPE = "application/x-gemi-rt-item"
 
 
+def _load_history_ui_module():
+    """Load sibling history_ui.py reliably even when plugin is imported via spec_from_file_location."""
+    mod_name = "gemi_daily_focus_history_ui"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    target = Path(__file__).resolve().parent / "history_ui.py"
+    spec = importlib.util.spec_from_file_location(mod_name, str(target))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load {target}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 class _FocusState:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, history_path: Optional[Path] = None) -> None:
         self.path = path
+        self.history_path = history_path or (path.parent / "history.json")
         self.running: List[dict] = []
         self.todos: List[dict] = []
         self.done: List[dict] = []
         self.ideas: List[dict] = []
+        self.history: Dict[str, List[dict]] = {}
         self.last_date: str = date.today().isoformat()
         self.load()
 
     def load(self) -> None:
+        if self.history_path.exists():
+            try:
+                hraw = json.loads(self.history_path.read_text(encoding="utf-8"))
+                if isinstance(hraw, dict):
+                    self.history = {
+                        str(k): [it for it in v if isinstance(it, dict)]
+                        for k, v in hraw.items()
+                        if isinstance(v, list)
+                    }
+            except Exception:
+                self.history = {}
+
         if not self.path.exists():
             return
         try:
@@ -98,18 +130,99 @@ class _FocusState:
                 self.save()
         except Exception:
             pass
-        self._rollover_if_needed()
+        self._auto_advance_if_empty_day()
 
-    def _rollover_if_needed(self) -> bool:
+    def _auto_advance_if_empty_day(self) -> bool:
+        """Advance last_date silently only when Done is empty and it's past late-night hours (>= 05:00)."""
         today = date.today().isoformat()
-        if self.last_date == today:
+        if self.last_date >= today:
             return False
-        # Drop yesterday's completed items; carry over unchecked todos and all running items
+        if not self.done and datetime.now().hour >= 5:
+            self.todos = [t for t in self.todos if not t.get("done")]
+            self.last_date = today
+            self.save()
+            return True
+        return False
+
+    def pending_new_day(self) -> bool:
+        return date.today().isoformat() > self.last_date
+
+    def save_history(self) -> None:
+        try:
+            self.history_path.parent.mkdir(parents=True, exist_ok=True)
+            self.history_path.write_text(
+                json.dumps(self.history, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def archive_and_start_new_day(self, new_day: Optional[str] = None) -> tuple[str, int]:
+        """Archive current Done list under `self.last_date` and advance active working day to `new_day`."""
+        old_day = self.last_date
+        target_new = str(new_day or date.today().isoformat())
+        archived = 0
+        if self.done:
+            bucket = list(self.history.get(old_day) or [])
+            seen_ids = {str(it.get("id") or "") for it in bucket if it.get("id")}
+            for item in self.done:
+                entry = dict(item)
+                entry["done_date"] = old_day
+                eid = str(entry.get("id") or "")
+                if eid and eid in seen_ids:
+                    continue
+                if eid:
+                    seen_ids.add(eid)
+                bucket.append(entry)
+                archived += 1
+            self.history[old_day] = bucket
+            self.save_history()
+        self.done = []
         self.todos = [t for t in self.todos if not t.get("done")]
-        self.done = [d for d in self.done if str(d.get("done_date") or "") >= today]
-        self.last_date = today
+        self.last_date = target_new
         self.save()
-        return True
+        return old_day, archived
+
+    def day_record_counts(self) -> Dict[str, int]:
+        counts: Dict[str, int] = {k: len(v) for k, v in self.history.items() if v}
+        active_items = self.get_day_items(self.last_date)
+        if active_items:
+            counts[self.last_date] = len(active_items)
+        return counts
+
+    def get_day_items(self, iso: str) -> List[dict]:
+        hist_items = list(self.history.get(iso) or [])
+        if iso != self.last_date:
+            return hist_items
+        merged = list(self.done)
+        seen = {str(it.get("id") or "") for it in merged if it.get("id")}
+        for it in hist_items:
+            iid = str(it.get("id") or "")
+            if iid and iid in seen:
+                continue
+            merged.append(it)
+        return merged
+
+    def delete_day_item(self, iso: str, item_id: str) -> None:
+        changed_state = False
+        changed_hist = False
+        if iso == self.last_date:
+            new_done = [d for d in self.done if d.get("id") != item_id]
+            if len(new_done) != len(self.done):
+                self.done = new_done
+                changed_state = True
+        if iso in self.history:
+            new_bucket = [d for d in self.history[iso] if d.get("id") != item_id]
+            if len(new_bucket) != len(self.history[iso]):
+                if new_bucket:
+                    self.history[iso] = new_bucket
+                else:
+                    del self.history[iso]
+                changed_hist = True
+        if changed_state:
+            self.save()
+        if changed_hist:
+            self.save_history()
 
     def save(self) -> None:
         try:
@@ -191,7 +304,7 @@ class _FocusState:
             "id": str(src.get("id") or uuid.uuid4().hex[:8]),
             "text": str(src.get("text") or "")[:80],
             "origin": "running",
-            "done_date": date.today().isoformat(),
+            "done_date": self.last_date,
             "due_hhmm": str(src.get("due_hhmm") or ""),
         }
         self.done.insert(0, entry)
@@ -207,7 +320,7 @@ class _FocusState:
             "id": str(src.get("id") or uuid.uuid4().hex[:8]),
             "text": str(src.get("text") or "")[:80],
             "origin": "todo",
-            "done_date": date.today().isoformat(),
+            "done_date": self.last_date,
             "due_hhmm": str(src.get("due_hhmm") or ""),
         }
         self.done.insert(0, entry)
@@ -406,7 +519,7 @@ class _FocusState:
         return True
 
     def due_reminders(self) -> List[dict]:
-        self._rollover_if_needed()
+        self._auto_advance_if_empty_day()
         now = datetime.now()
         today = now.date().isoformat()
         now_hm = now.strftime("%H:%M")
@@ -1254,13 +1367,22 @@ class _IdeasWindow(QWidget):
 class _RunningTodoPanel(QWidget):
     """Running (multiple active items) + Todo (daily checklist) panel inside ControlPopover."""
 
-    def __init__(self, ctx, store: _FocusState, badge: _RunningBadge, on_open_ideas=None, on_roll_ideas=None) -> None:
+    def __init__(
+        self,
+        ctx,
+        store: _FocusState,
+        badge: _RunningBadge,
+        on_open_ideas=None,
+        on_roll_ideas=None,
+        on_done_changed=None,
+    ) -> None:
         super().__init__(None)
         self._ctx = ctx
         self._store = store
         self._badge = badge
         self._on_open_ideas = on_open_ideas
         self._on_roll_ideas = on_roll_ideas
+        self._on_done_changed = on_done_changed
         self._editing_running_id = ""
         self._editing_todo_id = ""
         self._done_expanded = False
@@ -1436,7 +1558,13 @@ class _RunningTodoPanel(QWidget):
             "border-radius: 4px; padding: 0 5px; font-size: 10px; }"
             "QPushButton:hover { color: #F87171; background: rgba(248, 113, 113, 28); }"
         )
-        self._done_clear_btn.clicked.connect(lambda: (self._store.clear_done(), self.refresh_done()))
+        self._done_clear_btn.clicked.connect(
+            lambda: (
+                self._store.clear_done(),
+                self.refresh_done(),
+                self._on_done_changed() if self._on_done_changed else None,
+            )
+        )
         self._done_clear_btn.hide()
         dh_lay.addWidget(self._done_clear_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -1541,15 +1669,27 @@ class _RunningTodoPanel(QWidget):
 
     def _complete_running(self, item_id: str) -> None:
         if self._store.complete_running(item_id) is not None:
-            QTimer.singleShot(0, self.refresh_all)
+            def _sync() -> None:
+                self.refresh_all()
+                if self._on_done_changed is not None:
+                    self._on_done_changed()
+            QTimer.singleShot(0, _sync)
 
     def _complete_todo(self, item_id: str) -> None:
         if self._store.complete_todo(item_id) is not None:
-            QTimer.singleShot(0, self.refresh_all)
+            def _sync() -> None:
+                self.refresh_all()
+                if self._on_done_changed is not None:
+                    self._on_done_changed()
+            QTimer.singleShot(0, _sync)
 
     def _restore_done(self, item_id: str) -> None:
         if self._store.restore_done(item_id) is not None:
-            QTimer.singleShot(0, self.refresh_all)
+            def _sync() -> None:
+                self.refresh_all()
+                if self._on_done_changed is not None:
+                    self._on_done_changed()
+            QTimer.singleShot(0, _sync)
 
     def refresh_all(self) -> None:
         self.refresh_running()
@@ -1829,7 +1969,13 @@ class _RunningTodoPanel(QWidget):
                 "QPushButton { color: #64748B; background: transparent; border: none; font-size: 13px; }"
                 "QPushButton:hover { color: #F87171; }"
             )
-            del_btn.clicked.connect(lambda _=False, _id=did: (self._store.delete_done(_id), self.refresh_done()))
+            del_btn.clicked.connect(
+                lambda _=False, _id=did: (
+                    self._store.delete_done(_id),
+                    self.refresh_done(),
+                    self._on_done_changed() if self._on_done_changed else None,
+                )
+            )
             r_lay.addWidget(del_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
             self._done_list_layout.addWidget(row)
@@ -1843,8 +1989,89 @@ class _RunningTodoPanel(QWidget):
 
 
 def register(ctx) -> None:
-    store = _FocusState(ctx.data_dir / "state.json")
-    holder: Dict[str, object] = {}
+    store = _FocusState(ctx.data_dir / "state.json", ctx.data_dir / "history.json")
+    holder: Dict[str, object] = {"deferred_pair": None}
+
+    def _sync_history_win() -> None:
+        hw = holder.get("history_win")
+        if hw is not None and hw.isVisible():
+            hw.refresh()
+
+    def _sync_panel() -> None:
+        p = holder.get("panel")
+        if isinstance(p, _RunningTodoPanel):
+            p.refresh_all()
+
+    def _do_start_new_day() -> None:
+        if not store.pending_new_day():
+            return
+        old_day, archived_cnt = store.archive_and_start_new_day()
+        holder["deferred_pair"] = None
+        _sync_panel()
+        hw = holder.get("history_win")
+        if hw is not None:
+            hw._go_today()
+        short_old = old_day[5:] if len(old_day) >= 10 else old_day
+        if archived_cnt > 0:
+            msg = f"已将 {short_old} 的 {archived_cnt} 项完成记录归档，新的一天加油～"
+        else:
+            msg = "已开启新的一天，未完成的 Todo 已带到今天～"
+        ctx.notify(
+            state="idle",
+            title="新的一天",
+            message=msg,
+            ttl=4.5,
+            show_bubble=True,
+            session_id="ext:new_day",
+        )
+
+    def _ensure_prompt_card():
+        card = holder.get("prompt_card")
+        if card is None:
+            hui = _load_history_ui_module()
+            card = hui._NewDayPromptCard()
+
+            def _on_keep() -> None:
+                holder["deferred_pair"] = (store.last_date, date.today().isoformat())
+
+            card.start_new_day.connect(_do_start_new_day)
+            card.keep_previous_day.connect(_on_keep)
+            holder["prompt_card"] = card
+        return card
+
+    def _check_new_day(force: bool = False) -> None:
+        if not store.pending_new_day():
+            return
+        if not store.done:
+            # No Done items to archive: silently advance outside late-night hours
+            store._auto_advance_if_empty_day()
+            return
+        pair = (store.last_date, date.today().isoformat())
+        if not force and holder.get("deferred_pair") == pair:
+            return
+        card = _ensure_prompt_card()
+        if card.isVisible():
+            return
+        card.show_prompt(
+            old_day=store.last_date,
+            new_day=date.today().isoformat(),
+            done_count=len(store.done),
+            todo_count=len(store.todos),
+        )
+
+    def _ensure_history_window():
+        win = holder.get("history_win")
+        if win is None:
+            hui = _load_history_ui_module()
+            win = hui._DailyHistoryWindow(store=store)
+            win.data_changed.connect(_sync_panel)
+            win.request_new_day.connect(_do_start_new_day)
+            holder["history_win"] = win
+        return win
+
+    def _open_history() -> None:
+        win = _ensure_history_window()
+        win.show_centered_on_cursor_screen(focus_iso=store.last_date)
 
     def _ensure_ideas_window() -> _IdeasWindow:
         win = holder.get("ideas_win")
@@ -1856,12 +2083,7 @@ def register(ctx) -> None:
                 ),
             )
 
-            def _sync() -> None:
-                p = holder.get("panel")
-                if isinstance(p, _RunningTodoPanel):
-                    p.refresh_all()
-
-            win.promoted.connect(_sync)
+            win.promoted.connect(_sync_panel)
             holder["ideas_win"] = win
         return win
 
@@ -1892,10 +2114,11 @@ def register(ctx) -> None:
             badge,
             on_open_ideas=_open_ideas,
             on_roll_ideas=_roll_ideas,
+            on_done_changed=_sync_history_win,
         )
         holder["panel"] = panel
 
-        # Check due HH:MM reminders every 20 seconds
+        # Check due HH:MM reminders and date rollover every 20 seconds
         timer = QTimer(panel)
 
         def _check_due() -> None:
@@ -1908,10 +2131,13 @@ def register(ctx) -> None:
                     show_bubble=True,
                     session_id=f"ext:todo:{item.get('id', '')}",
                 )
+            _check_new_day(force=False)
 
         timer.timeout.connect(_check_due)
         timer.start(20000)
         holder["timer"] = timer
+        # Gently ask once shortly after launch if a previous day's Done awaits archiving
+        QTimer.singleShot(1500, lambda: _check_new_day(force=False))
         return panel
 
     def _on_state_change() -> None:
@@ -1933,10 +2159,17 @@ def register(ctx) -> None:
         iw = holder.get("ideas_win")
         if isinstance(iw, _IdeasWindow):
             iw.close()
+        hw = holder.get("history_win")
+        if hw is not None:
+            hw.close()
+        pc = holder.get("prompt_card")
+        if pc is not None:
+            pc.close()
 
     ctx.register_overview_widget(build_badge)
     ctx.register_panel_tab("Running & Todo", build_panel, tab_id=TAB_ID)
     ctx.register_menu_action("Running&Todo", _open_running_todo)
     ctx.register_menu_action("Ideas 存钱罐", _open_ideas)
+    ctx.register_menu_action("每日记录", _open_history)
     ctx.on_state_change(_on_state_change)
     ctx.on_shutdown(_shutdown)
