@@ -1813,22 +1813,6 @@ class _RunningTodoPanel(QWidget):
             cb.clicked.connect(lambda _id=did: self._restore_done(_id))
             r_lay.addWidget(cb, 0, Qt.AlignmentFlag.AlignVCenter)
 
-            badge = QLabel("R" if is_run else "T")
-            badge.setFixedSize(15, 15)
-            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            badge.setToolTip("原属于 Running" if is_run else "原属于 Todo")
-            if is_run:
-                badge.setStyleSheet(
-                    "color: #C7D2FE; background: rgba(67, 56, 202, 145);"
-                    "border-radius: 4px; font-size: 9px; font-weight: 700;"
-                )
-            else:
-                badge.setStyleSheet(
-                    "color: #A7F3D0; background: rgba(6, 95, 70, 145);"
-                    "border-radius: 4px; font-size: 9px; font-weight: 700;"
-                )
-            r_lay.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
-
             lbl = QLabel(text)
             lbl.setWordWrap(True)
             lbl.setStyleSheet(
