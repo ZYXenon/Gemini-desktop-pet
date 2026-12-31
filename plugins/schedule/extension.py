@@ -36,7 +36,6 @@ from PySide6.QtWidgets import (
     QMenu,
     QPushButton,
     QScrollArea,
-    QTimeEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -618,6 +617,164 @@ def _style_date_popup(date_edit: QDateEdit) -> None:
             )
 
 
+class _SmartTimeEdit(QFrame):
+    """Manual-friendly HH:mm time input (supports `14:00`, `14：00`, `1400`, `9:30`, `9`)
+    paired with inverted ▲/▼ chevron buttons (▲ decreases, ▼ increases).
+    """
+
+    editingFinished = Signal()
+
+    def __init__(self, initial_time: QTime, parent=None) -> None:
+        super().__init__(parent)
+        self._time = initial_time if initial_time.isValid() else QTime(9, 0)
+        self._enabled = True
+        self.setObjectName("smartTime")
+        self.setFixedWidth(68)
+        self._apply_style(True)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        self._edit = QLineEdit(self._time.toString("HH:mm"))
+        self._edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._edit.setMaxLength(5)
+        self._edit.setStyleSheet(
+            "QLineEdit { color: #F1F5F9; background: transparent; border: none;"
+            "padding: 0 2px; font-family: Consolas, monospace; font-size: 11px; }"
+            "QLineEdit:disabled { color: #475569; }"
+        )
+        self._edit.editingFinished.connect(self._commit_text)
+        lay.addWidget(self._edit, 1)
+
+        btns = QWidget()
+        btns.setFixedWidth(17)
+        b_lay = QVBoxLayout(btns)
+        b_lay.setContentsMargins(0, 0, 0, 0)
+        b_lay.setSpacing(0)
+
+        self._up_btn = QPushButton()
+        self._up_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._up_btn.setToolTip("减少时间")
+        self._up_btn.setStyleSheet(
+            "QPushButton { background: rgba(51, 65, 85, 220); border: none;"
+            "border-left: 1px solid rgba(148, 163, 184, 65);"
+            "border-bottom: 1px solid rgba(148, 163, 184, 45);"
+            "border-top-right-radius: 4px;"
+            f"image: url({_ARROW_UP_URL}); padding: 3px; }}"
+            "QPushButton:hover { background: rgba(79, 70, 229, 235); }"
+            "QPushButton:disabled { background: rgba(30, 41, 59, 100); }"
+        )
+        self._up_btn.clicked.connect(lambda: self.stepBy(-1))
+        b_lay.addWidget(self._up_btn, 1)
+
+        self._down_btn = QPushButton()
+        self._down_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._down_btn.setToolTip("增加时间")
+        self._down_btn.setStyleSheet(
+            "QPushButton { background: rgba(51, 65, 85, 220); border: none;"
+            "border-left: 1px solid rgba(148, 163, 184, 65);"
+            "border-bottom-right-radius: 4px;"
+            f"image: url({_ARROW_DOWN_URL}); padding: 3px; }}"
+            "QPushButton:hover { background: rgba(79, 70, 229, 235); }"
+            "QPushButton:disabled { background: rgba(30, 41, 59, 100); }"
+        )
+        self._down_btn.clicked.connect(lambda: self.stepBy(1))
+        b_lay.addWidget(self._down_btn, 1)
+
+        lay.addWidget(btns)
+
+    def _apply_style(self, enabled: bool) -> None:
+        if enabled:
+            self.setStyleSheet(
+                "QFrame#smartTime { background: rgba(15, 23, 42, 235);"
+                "border: 1px solid rgba(148, 163, 184, 90); border-radius: 5px; }"
+            )
+        else:
+            self.setStyleSheet(
+                "QFrame#smartTime { background: rgba(15, 23, 42, 110);"
+                "border: 1px solid rgba(71, 85, 105, 70); border-radius: 5px; }"
+            )
+
+    def setEnabled(self, enabled: bool) -> None:  # noqa: N802
+        self._enabled = bool(enabled)
+        self._edit.setEnabled(self._enabled)
+        self._up_btn.setEnabled(self._enabled)
+        self._down_btn.setEnabled(self._enabled)
+        self._apply_style(self._enabled)
+
+    def setStyleSheet(self, style: str) -> None:  # noqa: N802
+        # Ignore external QTimeEdit QSS overrides so inner layout stays crisp
+        if "QFrame#smartTime" in style:
+            super().setStyleSheet(style)
+
+    @staticmethod
+    def parse_time_text(raw: str) -> Optional[QTime]:
+        s = raw.strip().replace("：", ":").replace(".", ":")
+        if not s:
+            return None
+        if ":" in s:
+            parts = s.split(":", 1)
+            if not (parts[0].isdigit() and parts[1].isdigit()):
+                return None
+            h, m = int(parts[0]), int(parts[1])
+        elif s.isdigit():
+            if len(s) <= 2:
+                h, m = int(s), 0
+            elif len(s) == 3:
+                h, m = int(s[0]), int(s[1:])
+            elif len(s) == 4:
+                h, m = int(s[:2]), int(s[2:])
+            else:
+                return None
+        else:
+            return None
+        if 0 <= h <= 23 and 0 <= m <= 59:
+            return QTime(h, m)
+        return None
+
+    def _commit_text(self) -> None:
+        parsed = self.parse_time_text(self._edit.text())
+        if parsed is not None:
+            self._time = parsed
+        self._edit.setText(self._time.toString("HH:mm"))
+        self.editingFinished.emit()
+
+    def time(self) -> QTime:
+        parsed = self.parse_time_text(self._edit.text())
+        if parsed is not None:
+            self._time = parsed
+        return QTime(self._time)
+
+    def setTime(self, t: QTime) -> None:  # noqa: N802
+        if t.isValid():
+            self._time = QTime(t.hour(), t.minute())
+            self._edit.setText(self._time.toString("HH:mm"))
+
+    def stepBy(self, delta_dir: int) -> None:  # noqa: N802
+        """delta_dir < 0 (▲ button) decreases time; delta_dir > 0 (▼ button) increases time."""
+        # Step minutes by 15 if cursor is after ':', else step hours by 1
+        cur_pos = self._edit.cursorPosition()
+        txt = self._edit.text()
+        colon = txt.find(":")
+        in_minutes = self._edit.hasFocus() and colon >= 0 and cur_pos > colon
+        secs = (15 * 60 if in_minutes else 3600) * (1 if delta_dir > 0 else -1)
+        cur = self.time()
+        self.setTime(cur.addSecs(secs))
+        self.editingFinished.emit()
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        if not self._enabled:
+            event.ignore()
+            return
+        dy = event.angleDelta().y()
+        if dy > 0:
+            self.stepBy(-1)  # wheel up matches ▲ -> decrease
+        elif dy < 0:
+            self.stepBy(1)   # wheel down matches ▼ -> increase
+        event.accept()
+
+
 def _show_event_context_menu(
     parent: QWidget,
     global_pos: QPoint,
@@ -750,21 +907,19 @@ class _EventEditDialog(QDialog):
         qst = QTime(sm // 60, sm % 60) if sm is not None else QTime(9, 0)
         qen = QTime(em // 60, em % 60) if em is not None else qst.addSecs(3600)
 
-        self.start_edit = QTimeEdit(qst)
-        self.start_edit.setDisplayFormat("HH:mm")
+        self.start_edit = _SmartTimeEdit(qst)
         self.start_edit.setFixedHeight(25)
         self.start_edit.setFixedWidth(68)
         self.start_edit.setStyleSheet(picker_css)
         self.start_edit.setEnabled(not is_allday)
-        self.start_edit.timeChanged.connect(self._sync_end)
+        self.start_edit.editingFinished.connect(lambda: self._sync_end(self.start_edit.time()))
         tm_row.addWidget(self.start_edit)
 
         sep = QLabel("-")
         sep.setStyleSheet("color: #64748B; font-size: 11px; background: transparent;")
         tm_row.addWidget(sep)
 
-        self.end_edit = QTimeEdit(qen)
-        self.end_edit.setDisplayFormat("HH:mm")
+        self.end_edit = _SmartTimeEdit(qen)
         self.end_edit.setFixedHeight(25)
         self.end_edit.setFixedWidth(68)
         self.end_edit.setStyleSheet(picker_css)
@@ -1460,21 +1615,19 @@ class _CalendarWindow(QWidget):
         self.allday_cb.toggled.connect(self._on_allday_toggled)
         dt_row.addWidget(self.allday_cb)
 
-        self.start_edit = QTimeEdit(QTime(9, 0))
-        self.start_edit.setDisplayFormat("HH:mm")
+        self.start_edit = _SmartTimeEdit(QTime(9, 0))
         self.start_edit.setFixedHeight(23)
         self.start_edit.setFixedWidth(68)
         self.start_edit.setStyleSheet(picker_css)
         self.start_edit.setEnabled(False)
-        self.start_edit.timeChanged.connect(self._sync_end_time_min)
+        self.start_edit.editingFinished.connect(lambda: self._sync_end_time_min(self.start_edit.time()))
         dt_row.addWidget(self.start_edit)
 
         dash_lbl = QLabel("-")
         dash_lbl.setStyleSheet("color: #64748B; font-size: 10px; background: transparent;")
         dt_row.addWidget(dash_lbl)
 
-        self.end_edit = QTimeEdit(QTime(10, 0))
-        self.end_edit.setDisplayFormat("HH:mm")
+        self.end_edit = _SmartTimeEdit(QTime(10, 0))
         self.end_edit.setFixedHeight(23)
         self.end_edit.setFixedWidth(68)
         self.end_edit.setStyleSheet(picker_css)
