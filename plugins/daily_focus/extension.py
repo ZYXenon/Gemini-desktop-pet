@@ -18,7 +18,7 @@ import re
 import sys
 import time
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -270,26 +270,49 @@ class _FocusState:
                 return True
         return False
 
-    def add_todo(self, raw_text: str) -> Optional[dict]:
+    def add_todo(self, raw_text: str, due_hhmm: str = "") -> Optional[dict]:
         s = " ".join(str(raw_text or "").split())
         if not s:
             return None
-        due_hhmm = ""
+        resolved_due = self._normalize_hhmm(due_hhmm)
         m = _TIME_RE.match(s)
         if m:
-            due_hhmm = f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
+            resolved_due = f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
             s = m.group(3).strip()
+        if not s:
+            return None
         item = {
             "id": uuid.uuid4().hex[:8],
             "text": s[:80],
             "done": False,
-            "due_hhmm": due_hhmm,
+            "due_hhmm": resolved_due,
             "reminded_date": "",
             "created_date": date.today().isoformat(),
         }
         self.todos.insert(0, item)
         self.save()
         return item
+
+    @staticmethod
+    def _normalize_hhmm(raw: str) -> str:
+        s = str(raw or "").strip().replace("：", ":")
+        m = re.match(r"^([01]?\d|2[0-3]):([0-5]\d)$", s)
+        if not m:
+            return ""
+        return f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
+
+    def set_todo_reminder(self, todo_id: str, due_hhmm: str) -> bool:
+        normalized = self._normalize_hhmm(due_hhmm)
+        for t in self.todos:
+            if t.get("id") == todo_id:
+                old_due = str(t.get("due_hhmm") or "")
+                if old_due == normalized:
+                    return False
+                t["due_hhmm"] = normalized
+                t["reminded_date"] = ""
+                self.save()
+                return True
+        return False
 
     def toggle_todo(self, todo_id: str, done: bool) -> None:
         if done:
@@ -1370,6 +1393,311 @@ class _IdeasWindow(QWidget):
         p.drawRoundedRect(rect, 14, 14)
 
 
+class _AlarmIconBtn(QPushButton):
+    """Crisp vector alarm-clock button (no emoji boxes); optionally shows HH:MM when armed."""
+
+    def __init__(self, compact: bool = False, parent=None) -> None:
+        super().__init__(parent)
+        self._compact = compact
+        self._hhmm = ""
+        self._hover = False
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.set_time("")
+
+    def set_time(self, hhmm: str) -> None:
+        self._hhmm = str(hhmm or "").strip()
+        if self._compact:
+            self.setFixedSize(20, 20)
+            self.setToolTip(f"提醒时间 {self._hhmm} · 点击修改或关闭" if self._hhmm else "设置定时提醒")
+        else:
+            if self._hhmm:
+                self.setFixedSize(58, 28)
+                self.setToolTip(f"将在 {self._hhmm} 提醒 · 点击修改或关闭")
+            else:
+                self.setFixedSize(28, 28)
+                self.setToolTip("可选：为新 Todo 设置定时提醒")
+        self.update()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        from PySide6.QtCore import QPointF
+        from PySide6.QtGui import QPen
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w, h = float(self.width()), float(self.height())
+        active = bool(self._hhmm)
+
+        if not self._compact:
+            rect = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+            if active:
+                bg = QColor(180, 83, 9, 200 if self._hover else 155)
+                bd = QColor("#FBBF24")
+            else:
+                bg = QColor(30, 41, 59, 235 if self._hover else 200)
+                bd = QColor("#FBBF24") if self._hover else QColor(148, 163, 184, 85)
+            p.setBrush(bg)
+            p.setPen(QPen(bd, 1.0))
+            p.drawRoundedRect(rect, 6.0, 6.0)
+        elif self._hover:
+            p.setBrush(QColor(251, 191, 36, 36))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawRoundedRect(QRectF(0, 0, w, h), 4.0, 4.0)
+
+        stroke = QColor("#FDE68A" if active else ("#FCD34D" if self._hover else ("#64748B" if self._compact else "#94A3B8")))
+        cx = 11.5 if (not self._compact and active) else w / 2.0
+        cy = h / 2.0 + 0.5
+        r = 4.6 if self._compact else 5.2
+
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(stroke, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        # Clock face
+        p.drawEllipse(QPointF(cx, cy), r, r)
+        # Top bell ears
+        p.drawLine(QPointF(cx - r * 0.9, cy - r * 0.72), QPointF(cx - r * 0.35, cy - r * 1.15))
+        p.drawLine(QPointF(cx + r * 0.9, cy - r * 0.72), QPointF(cx + r * 0.35, cy - r * 1.15))
+        # Hands
+        p.drawLine(QPointF(cx, cy), QPointF(cx, cy - r * 0.52))
+        p.drawLine(QPointF(cx, cy), QPointF(cx + r * 0.42, cy + r * 0.16))
+
+        if not self._compact and active:
+            font = p.font()
+            font.setPointSize(8)
+            font.setBold(True)
+            p.setFont(font)
+            p.setPen(QColor("#FEF3C7"))
+            p.drawText(QRectF(20.0, 0.0, w - 23.0, h), Qt.AlignmentFlag.AlignCenter, self._hhmm)
+
+
+class _ReminderPopover(QWidget):
+    """Lightweight dark-glass HH:MM reminder picker popup (optional on/off)."""
+
+    picked = Signal(str)  # "" to clear/disable, or "HH:MM"
+
+    def __init__(self, initial_hhmm: str = "", parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.WindowType.Popup
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedWidth(214)
+
+        now = datetime.now()
+        if initial_hhmm and _FocusState._normalize_hhmm(initial_hhmm):
+            parts = _FocusState._normalize_hhmm(initial_hhmm).split(":")
+            self._hour, self._minute = int(parts[0]), int(parts[1])
+            self._has_existing = True
+        else:
+            # Default suggestion: now + 30 min rounded up to nearest 5 min
+            seed = now + timedelta(minutes=30)
+            rounded_min = ((seed.minute + 4) // 5) * 5
+            if rounded_min >= 60:
+                seed = seed + timedelta(hours=1)
+                rounded_min = 0
+            self._hour, self._minute = seed.hour, rounded_min
+            self._has_existing = False
+
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(7)
+
+        title = QLabel("定时提醒（可选）")
+        title.setStyleSheet("color: #FCD34D; font-size: 11px; font-weight: 700; background: transparent;")
+        root.addWidget(title)
+
+        # Manual HH : MM stepper row (no QTimeEdit quirks)
+        t_row = QHBoxLayout()
+        t_row.setSpacing(5)
+        t_row.addStretch()
+
+        edit_css = (
+            "QLineEdit { color: #FFFFFF; background: rgba(15, 23, 42, 235);"
+            "border: 1px solid rgba(251, 191, 36, 110); border-radius: 6px;"
+            "font-size: 13px; font-weight: 700; padding: 2px 4px; }"
+            "QLineEdit:focus { border-color: #FBBF24; }"
+        )
+        step_css = (
+            "QPushButton { color: #CBD5E1; background: rgba(30, 41, 59, 210);"
+            "border: 1px solid rgba(148, 163, 184, 65); border-radius: 4px; font-size: 9px; padding: 0; }"
+            "QPushButton:hover { color: #FFFFFF; background: rgba(180, 83, 9, 180); border-color: #FBBF24; }"
+        )
+
+        self._hh_edit = QLineEdit(f"{self._hour:02d}")
+        self._hh_edit.setFixedSize(40, 28)
+        self._hh_edit.setMaxLength(2)
+        self._hh_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._hh_edit.setStyleSheet(edit_css)
+        self._hh_edit.textChanged.connect(lambda: self._sync_from_text())
+        hh_col = QVBoxLayout()
+        hh_col.setSpacing(2)
+        h_up = QPushButton("▲")
+        h_up.setFixedSize(40, 14)
+        h_up.setCursor(Qt.CursorShape.PointingHandCursor)
+        h_up.setStyleSheet(step_css)
+        h_up.clicked.connect(lambda: self._bump_hour(1))
+        h_dn = QPushButton("▼")
+        h_dn.setFixedSize(40, 14)
+        h_dn.setCursor(Qt.CursorShape.PointingHandCursor)
+        h_dn.setStyleSheet(step_css)
+        h_dn.clicked.connect(lambda: self._bump_hour(-1))
+        hh_col.addWidget(h_up)
+        hh_col.addWidget(self._hh_edit)
+        hh_col.addWidget(h_dn)
+        t_row.addLayout(hh_col)
+
+        colon = QLabel(":")
+        colon.setStyleSheet("color: #FDE68A; font-size: 16px; font-weight: 700; background: transparent;")
+        t_row.addWidget(colon, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._mm_edit = QLineEdit(f"{self._minute:02d}")
+        self._mm_edit.setFixedSize(40, 28)
+        self._mm_edit.setMaxLength(2)
+        self._mm_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._mm_edit.setStyleSheet(edit_css)
+        self._mm_edit.textChanged.connect(lambda: self._sync_from_text())
+        mm_col = QVBoxLayout()
+        mm_col.setSpacing(2)
+        m_up = QPushButton("▲")
+        m_up.setFixedSize(40, 14)
+        m_up.setCursor(Qt.CursorShape.PointingHandCursor)
+        m_up.setStyleSheet(step_css)
+        m_up.clicked.connect(lambda: self._bump_minute(5))
+        m_dn = QPushButton("▼")
+        m_dn.setFixedSize(40, 14)
+        m_dn.setCursor(Qt.CursorShape.PointingHandCursor)
+        m_dn.setStyleSheet(step_css)
+        m_dn.clicked.connect(lambda: self._bump_minute(-5))
+        mm_col.addWidget(m_up)
+        mm_col.addWidget(self._mm_edit)
+        mm_col.addWidget(m_dn)
+        t_row.addLayout(mm_col)
+        t_row.addStretch()
+        root.addLayout(t_row)
+
+        # Quick offset presets
+        p_row = QHBoxLayout()
+        p_row.setSpacing(4)
+        preset_css = (
+            "QPushButton { color: #CBD5E1; background: rgba(30, 41, 59, 195);"
+            "border: 1px solid rgba(148, 163, 184, 55); border-radius: 5px;"
+            "font-size: 10px; padding: 2px 4px; }"
+            "QPushButton:hover { color: #FEF3C7; background: rgba(180, 83, 9, 175); border-color: #FBBF24; }"
+        )
+        for lbl, mins in (("+15m", 15), ("+30m", 30), ("+1h", 60), ("+2h", 120)):
+            b = QPushButton(lbl)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setFixedHeight(22)
+            b.setStyleSheet(preset_css)
+            b.clicked.connect(lambda _=False, dm=mins: self._apply_offset(dm))
+            p_row.addWidget(b, 1)
+        root.addLayout(p_row)
+
+        # Action row
+        act_row = QHBoxLayout()
+        act_row.setSpacing(6)
+        clear_btn = QPushButton("清除提醒" if self._has_existing else "不提醒")
+        clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        clear_btn.setFixedHeight(24)
+        clear_btn.setStyleSheet(
+            "QPushButton { color: #CBD5E1; background: rgba(51, 65, 85, 195);"
+            "border: none; border-radius: 5px; font-size: 10px; padding: 0 8px; }"
+            "QPushButton:hover { color: #FFFFFF; background: rgba(71, 85, 105, 235); }"
+        )
+        clear_btn.clicked.connect(self._clear)
+        act_row.addWidget(clear_btn, 1)
+
+        ok_btn = QPushButton("确定")
+        ok_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        ok_btn.setFixedHeight(24)
+        ok_btn.setStyleSheet(
+            "QPushButton { color: #1E1B4B; background: #FBBF24;"
+            "border: none; border-radius: 5px; font-size: 10px; font-weight: 700; padding: 0 10px; }"
+            "QPushButton:hover { background: #FCD34D; }"
+        )
+        ok_btn.clicked.connect(self._confirm)
+        act_row.addWidget(ok_btn, 1)
+        root.addLayout(act_row)
+
+    def _sync_from_text(self) -> None:
+        ht = self._hh_edit.text().strip()
+        mt = self._mm_edit.text().strip()
+        if ht.isdigit():
+            self._hour = max(0, min(23, int(ht)))
+        if mt.isdigit():
+            self._minute = max(0, min(59, int(mt)))
+
+    def _refresh_fields(self) -> None:
+        self._hh_edit.blockSignals(True)
+        self._mm_edit.blockSignals(True)
+        self._hh_edit.setText(f"{self._hour:02d}")
+        self._mm_edit.setText(f"{self._minute:02d}")
+        self._hh_edit.blockSignals(False)
+        self._mm_edit.blockSignals(False)
+
+    def _bump_hour(self, delta: int) -> None:
+        self._hour = (self._hour + delta) % 24
+        self._refresh_fields()
+
+    def _bump_minute(self, delta: int) -> None:
+        total = (self._hour * 60 + self._minute + delta) % (24 * 60)
+        self._hour, self._minute = divmod(total, 60)
+        self._refresh_fields()
+
+    def _apply_offset(self, minutes: int) -> None:
+        dt = datetime.now() + timedelta(minutes=minutes)
+        self._hour, self._minute = dt.hour, dt.minute
+        self._refresh_fields()
+
+    def _clear(self) -> None:
+        self.picked.emit("")
+        self.close()
+
+    def _confirm(self) -> None:
+        self._sync_from_text()
+        self.picked.emit(f"{self._hour:02d}:{self._minute:02d}")
+        self.close()
+
+    def show_near(self, anchor: QWidget) -> None:
+        self.adjustSize()
+        pos = anchor.mapToGlobal(QPoint(anchor.width() - self.width(), anchor.height() + 4))
+        screen = QApplication.screenAt(anchor.mapToGlobal(QPoint(0, 0))) or QApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            x = max(geo.left() + 6, min(pos.x(), geo.right() - self.width() - 6))
+            y = pos.y()
+            if y + self.height() > geo.bottom() - 6:
+                y = anchor.mapToGlobal(QPoint(0, 0)).y() - self.height() - 4
+            y = max(geo.top() + 6, y)
+            pos = QPoint(x, y)
+        self.move(pos)
+        self.show()
+        self.raise_()
+        self._hh_edit.setFocus()
+        self._hh_edit.selectAll()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(1, 1, self.width() - 2, self.height() - 2)
+        p.setBrush(QColor(24, 28, 46, 248))
+        p.setPen(QColor(251, 191, 36, 150))
+        p.drawRoundedRect(rect, 10, 10)
+
+
 class _RunningTodoPanel(QWidget):
     """Running (multiple active items) + Todo (daily checklist) panel inside ControlPopover."""
 
@@ -1391,6 +1719,8 @@ class _RunningTodoPanel(QWidget):
         self._on_done_changed = on_done_changed
         self._editing_running_id = ""
         self._editing_todo_id = ""
+        self._pending_todo_due = ""
+        self._reminder_popup: Optional[_ReminderPopover] = None
         self._done_expanded = False
         self._build_ui()
         self.refresh_all()
@@ -1482,7 +1812,7 @@ class _RunningTodoPanel(QWidget):
         t_input_row = QHBoxLayout()
         t_input_row.setSpacing(6)
         self.todo_input = QLineEdit()
-        self.todo_input.setPlaceholderText("添加 Todo，如 15:30 开组会")
+        self.todo_input.setPlaceholderText("添加 Todo，回车新建")
         self.todo_input.setFixedHeight(28)
         self.todo_input.setStyleSheet(
             "QLineEdit { color: #F8FAFC; background: rgba(15, 23, 42, 225);"
@@ -1492,6 +1822,10 @@ class _RunningTodoPanel(QWidget):
         )
         self.todo_input.returnPressed.connect(self._add_todo)
         t_input_row.addWidget(self.todo_input, 1)
+
+        self._todo_alarm_btn = _AlarmIconBtn(compact=False)
+        self._todo_alarm_btn.clicked.connect(self._open_new_todo_reminder_picker)
+        t_input_row.addWidget(self._todo_alarm_btn)
 
         add_todo_btn = QPushButton("+")
         add_todo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1636,12 +1970,33 @@ class _RunningTodoPanel(QWidget):
         self.running_input.clear()
         self.refresh_running()
 
+    def _open_new_todo_reminder_picker(self) -> None:
+        pop = _ReminderPopover(self._pending_todo_due, parent=None)
+        pop.picked.connect(self._set_pending_todo_due)
+        self._reminder_popup = pop
+        pop.show_near(self._todo_alarm_btn)
+
+    def _set_pending_todo_due(self, hhmm: str) -> None:
+        self._pending_todo_due = hhmm
+        self._todo_alarm_btn.set_time(hhmm)
+
+    def _open_item_reminder_picker(self, todo_id: str, current_due: str, anchor: QWidget) -> None:
+        pop = _ReminderPopover(current_due, parent=None)
+        pop.picked.connect(lambda val, _id=todo_id: self._apply_item_reminder(_id, val))
+        self._reminder_popup = pop
+        pop.show_near(anchor)
+
+    def _apply_item_reminder(self, todo_id: str, hhmm: str) -> None:
+        if self._store.set_todo_reminder(todo_id, hhmm):
+            QTimer.singleShot(0, self.refresh_todos)
+
     def _add_todo(self) -> None:
         txt = self.todo_input.text()
         if not txt.strip():
             return
-        self._store.add_todo(txt)
+        self._store.add_todo(txt, due_hhmm=self._pending_todo_due)
         self.todo_input.clear()
+        self._set_pending_todo_due("")
         self.refresh_todos()
 
     def _begin_edit_running(self, item_id: str) -> None:
@@ -1866,19 +2221,33 @@ class _RunningTodoPanel(QWidget):
                 r_lay.addWidget(lbl, 1)
 
             if not is_editing and due and not is_done:
-                due_lbl = QLabel(due)
-                due_lbl.setStyleSheet(
-                    "color: #FDE68A; background: rgba(180, 83, 9, 145);"
-                    "border-radius: 4px; padding: 1px 5px; font-size: 10px;"
+                due_btn = QPushButton(due)
+                due_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                due_btn.setFixedHeight(19)
+                due_btn.setToolTip(f"将在 {due} 提醒 · 点击修改或关闭")
+                due_btn.setStyleSheet(
+                    "QPushButton { color: #FDE68A; background: rgba(180, 83, 9, 145);"
+                    "border: 1px solid rgba(251, 191, 36, 95); border-radius: 4px;"
+                    "padding: 0 5px; font-size: 10px; }"
+                    "QPushButton:hover { color: #FFFBEB; background: rgba(217, 119, 6, 200); }"
                 )
-                r_lay.addWidget(due_lbl, 0, Qt.AlignmentFlag.AlignTop)
-            elif not is_editing and is_carry and not is_done:
-                tag_lbl = QLabel("昨日")
-                tag_lbl.setStyleSheet(
-                    "color: #C7D2FE; background: rgba(67, 56, 202, 145);"
-                    "border-radius: 4px; padding: 1px 5px; font-size: 10px;"
+                due_btn.clicked.connect(
+                    lambda _=False, _id=tid, _d=due, _b=due_btn: self._open_item_reminder_picker(_id, _d, _b)
                 )
-                r_lay.addWidget(tag_lbl, 0, Qt.AlignmentFlag.AlignTop)
+                r_lay.addWidget(due_btn, 0, Qt.AlignmentFlag.AlignTop)
+            elif not is_editing and not is_done:
+                if is_carry:
+                    tag_lbl = QLabel("昨日")
+                    tag_lbl.setStyleSheet(
+                        "color: #C7D2FE; background: rgba(67, 56, 202, 145);"
+                        "border-radius: 4px; padding: 1px 5px; font-size: 10px;"
+                    )
+                    r_lay.addWidget(tag_lbl, 0, Qt.AlignmentFlag.AlignTop)
+                row_alarm = _AlarmIconBtn(compact=True)
+                row_alarm.clicked.connect(
+                    lambda _=False, _id=tid, _b=row_alarm: self._open_item_reminder_picker(_id, "", _b)
+                )
+                r_lay.addWidget(row_alarm, 0, Qt.AlignmentFlag.AlignTop)
 
             del_btn = QPushButton("×")
             del_btn.setFixedSize(20, 20)
