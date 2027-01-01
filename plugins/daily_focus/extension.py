@@ -593,10 +593,14 @@ def _make_scroll_area(max_h: int) -> QScrollArea:
     sa.setFrameShape(QFrame.Shape.NoFrame)
     sa.setMaximumHeight(max_h)
     sa.setStyleSheet(
-        "QScrollArea { background: transparent; }"
-        "QScrollBar:vertical { width: 5px; background: transparent; }"
-        "QScrollBar::handle:vertical { background: rgba(148,163,184,90); border-radius: 2px; }"
+        "QScrollArea { background: transparent; border: none; }"
+        "QScrollBar:vertical { width: 6px; background: rgba(15, 23, 42, 220); margin: 0px; border: none; border-radius: 3px; }"
+        "QScrollBar::handle:vertical { background: rgba(203, 213, 225, 165); min-height: 22px; border-radius: 3px; }"
+        "QScrollBar::handle:vertical:hover { background: rgba(226, 232, 240, 225); }"
+        "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; border: none; background: none; }"
+        "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }"
     )
+    sa.viewport().setStyleSheet("background: transparent;")
     return sa
 
 
