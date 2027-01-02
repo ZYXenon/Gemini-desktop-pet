@@ -301,6 +301,84 @@ class _FocusState:
             return ""
         return f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
 
+    @staticmethod
+    def _normalize_subtasks(raw) -> List[dict]:
+        if not isinstance(raw, list):
+            return []
+        result: List[dict] = []
+        for it in raw:
+            if not isinstance(it, dict):
+                continue
+            txt = " ".join(str(it.get("text") or "").split())[:60]
+            if not txt:
+                continue
+            result.append(
+                {
+                    "id": str(it.get("id") or uuid.uuid4().hex[:8]),
+                    "text": txt,
+                    "done": bool(it.get("done")),
+                }
+            )
+        return result
+
+    def add_subtask(self, todo_id: str, raw_text: str) -> Optional[dict]:
+        s = " ".join(str(raw_text or "").split())[:60]
+        if not s:
+            return None
+        for t in self.todos:
+            if t.get("id") == todo_id:
+                subs = self._normalize_subtasks(t.get("subtasks"))
+                sub = {"id": uuid.uuid4().hex[:8], "text": s, "done": False}
+                subs.append(sub)
+                t["subtasks"] = subs
+                self.save()
+                return sub
+        return None
+
+    def toggle_subtask(self, todo_id: str, sub_id: str) -> Optional[bool]:
+        for t in self.todos:
+            if t.get("id") == todo_id:
+                subs = self._normalize_subtasks(t.get("subtasks"))
+                for sub in subs:
+                    if sub["id"] == sub_id:
+                        sub["done"] = not sub["done"]
+                        t["subtasks"] = subs
+                        self.save()
+                        return sub["done"]
+        return None
+
+    def update_subtask(self, todo_id: str, sub_id: str, raw_text: str) -> bool:
+        s = " ".join(str(raw_text or "").split())[:60]
+        if not s:
+            return False
+        for t in self.todos:
+            if t.get("id") == todo_id:
+                subs = self._normalize_subtasks(t.get("subtasks"))
+                for sub in subs:
+                    if sub["id"] == sub_id:
+                        if sub["text"] == s:
+                            return False
+                        sub["text"] = s
+                        t["subtasks"] = subs
+                        self.save()
+                        return True
+        return False
+
+    def delete_subtask(self, todo_id: str, sub_id: str) -> bool:
+        for t in self.todos:
+            if t.get("id") == todo_id:
+                subs = self._normalize_subtasks(t.get("subtasks"))
+                kept = [sub for sub in subs if sub["id"] != sub_id]
+                if len(kept) == len(subs):
+                    return False
+                if kept:
+                    t["subtasks"] = kept
+                else:
+                    t.pop("subtasks", None)
+                self.save()
+                return True
+        return False
+
     def set_todo_reminder(self, todo_id: str, due_hhmm: str) -> bool:
         normalized = self._normalize_hhmm(due_hhmm)
         for t in self.todos:
@@ -332,6 +410,9 @@ class _FocusState:
             "done_date": self.last_date,
             "due_hhmm": str(src.get("due_hhmm") or ""),
         }
+        subs = self._normalize_subtasks(src.get("subtasks"))
+        if subs:
+            entry["subtasks"] = subs
         self.done.insert(0, entry)
         self.save()
         return entry
@@ -348,6 +429,9 @@ class _FocusState:
             "done_date": self.last_date,
             "due_hhmm": str(src.get("due_hhmm") or ""),
         }
+        subs = self._normalize_subtasks(src.get("subtasks"))
+        if subs:
+            entry["subtasks"] = subs
         self.done.insert(0, entry)
         self.save()
         return entry
@@ -358,6 +442,7 @@ class _FocusState:
             return None
         src = self.done.pop(idx)
         origin = str(src.get("origin") or "todo")
+        subs = self._normalize_subtasks(src.get("subtasks"))
         if origin == "running":
             item = {
                 "id": str(src.get("id") or uuid.uuid4().hex[:8]),
@@ -366,6 +451,8 @@ class _FocusState:
             }
             if src.get("due_hhmm"):
                 item["due_hhmm"] = str(src.get("due_hhmm"))
+            if subs:
+                item["subtasks"] = subs
             self.running.insert(0, item)
             self.save()
             return "running"
@@ -377,6 +464,8 @@ class _FocusState:
             "reminded_date": "",
             "created_date": date.today().isoformat(),
         }
+        if subs:
+            item["subtasks"] = subs
         self.todos.insert(0, item)
         self.save()
         return "todo"
@@ -496,6 +585,9 @@ class _FocusState:
                 }
                 if src_item.get("due_hhmm"):
                     new_item["due_hhmm"] = str(src_item.get("due_hhmm"))
+                subs = self._normalize_subtasks(src_item.get("subtasks"))
+                if subs:
+                    new_item["subtasks"] = subs
             dst_index = max(0, min(int(dst_index), len(self.running)))
             self.running.insert(dst_index, new_item)
         elif dst_kind == "ideas":
@@ -511,6 +603,9 @@ class _FocusState:
                 }
                 if src_item.get("due_hhmm"):
                     new_item["due_hhmm"] = str(src_item.get("due_hhmm"))
+                subs = self._normalize_subtasks(src_item.get("subtasks"))
+                if subs:
+                    new_item["subtasks"] = subs
             dst_index = max(0, min(int(dst_index), len(self.ideas)))
             self.ideas.insert(dst_index, new_item)
         else:
@@ -534,6 +629,9 @@ class _FocusState:
                     "reminded_date": "",
                     "created_date": date.today().isoformat(),
                 }
+                subs = self._normalize_subtasks(src_item.get("subtasks"))
+                if subs:
+                    new_item["subtasks"] = subs
                 unchecked_cnt = sum(1 for t in ordered if not t.get("done"))
                 dst_index = min(dst_index, unchecked_cnt)
             dst_index = max(0, min(int(dst_index), len(ordered)))
@@ -1698,6 +1796,128 @@ class _ReminderPopover(QWidget):
         p.drawRoundedRect(rect, 10, 10)
 
 
+class _SubtaskIconBtn(QPushButton):
+    """Compact vector icon button for adding/expanding Todo subtasks (no missing glyphs)."""
+
+    def __init__(self, has_items: bool = False, parent=None) -> None:
+        super().__init__(parent)
+        self._has_items = has_items
+        self._hover = False
+        self.setFixedSize(18, 20)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("添加子步骤" if not has_items else "展开并添加子步骤")
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        from PySide6.QtCore import QPointF
+        from PySide6.QtGui import QPen
+
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if self._hover:
+            p.setBrush(QColor(52, 211, 153, 38))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawRoundedRect(QRectF(0, 0, self.width(), self.height()), 4.0, 4.0)
+        col = QColor("#6EE7B7" if self._hover else ("#34D399" if self._has_items else "#64748B"))
+        p.setPen(QPen(col, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        # Subtle indented list lines + plus sign
+        p.drawLine(QPointF(3.5, 6.5), QPointF(11.5, 6.5))
+        p.drawLine(QPointF(5.5, 10.5), QPointF(10.0, 10.5))
+        p.drawLine(QPointF(5.5, 14.5), QPointF(9.0, 14.5))
+        p.drawLine(QPointF(12.8, 12.8), QPointF(12.8, 16.4))
+        p.drawLine(QPointF(11.0, 14.6), QPointF(14.6, 14.6))
+
+
+class _SubtaskAddLine(QLineEdit):
+    """Inline subtask entry: Enter submits and stays open; Esc/empty blur closes."""
+
+    submitted = Signal(str)
+    closed = Signal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._closed = False
+        self.setPlaceholderText("输入子步骤，回车添加（Esc 收起）")
+        self.setFixedHeight(22)
+        self.setStyleSheet(
+            "QLineEdit { color: #F8FAFC; background: rgba(15, 23, 42, 235);"
+            "border: 1px solid rgba(52, 211, 153, 125); border-radius: 5px;"
+            "padding: 1px 6px; font-size: 11px; }"
+            "QLineEdit:focus { border-color: #34D399; }"
+        )
+        self.returnPressed.connect(self._on_return)
+        QTimer.singleShot(0, self.setFocus)
+
+    def _on_return(self) -> None:
+        txt = self.text().strip()
+        if not txt:
+            self._close_once()
+            return
+        self._closed = True
+        self.submitted.emit(txt)
+
+    def _close_once(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.closed.emit()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Escape:
+            self._close_once()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        super().mousePressEvent(event)
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        super().mouseDoubleClickEvent(event)
+        event.accept()
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802
+        super().focusOutEvent(event)
+        if not self._closed:
+            txt = self.text().strip()
+            if txt:
+                self._closed = True
+                self.submitted.emit(txt)
+            else:
+                self._close_once()
+
+
+class _SubtaskRow(QFrame):
+    """Sub-step row that isolates double-click editing and presses from its parent Todo card."""
+
+    edit_requested = Signal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setStyleSheet("QFrame { background: rgba(30, 41, 59, 130); border: none; border-radius: 5px; }")
+        self.setToolTip("双击编辑子步骤")
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.edit_requested.emit()
+            event.accept()
+            return
+        event.accept()
+
+
 class _RunningTodoPanel(QWidget):
     """Running (multiple active items) + Todo (daily checklist) panel inside ControlPopover."""
 
@@ -1719,6 +1939,10 @@ class _RunningTodoPanel(QWidget):
         self._on_done_changed = on_done_changed
         self._editing_running_id = ""
         self._editing_todo_id = ""
+        self._expanded_todo_ids: set[str] = set()
+        self._adding_subtask_todo_id = ""
+        self._editing_subtask: tuple[str, str] = ("", "")
+        self._scroll_to_todo_id = ""
         self._pending_todo_due = ""
         self._reminder_popup: Optional[_ReminderPopover] = None
         self._done_expanded = False
@@ -2025,6 +2249,59 @@ class _RunningTodoPanel(QWidget):
         self._editing_todo_id = ""
         QTimer.singleShot(0, self.refresh_todos)
 
+    def _toggle_todo_expanded(self, todo_id: str) -> None:
+        if todo_id in self._expanded_todo_ids:
+            self._expanded_todo_ids.discard(todo_id)
+            if self._adding_subtask_todo_id == todo_id:
+                self._adding_subtask_todo_id = ""
+        else:
+            self._expanded_todo_ids.add(todo_id)
+            self._scroll_to_todo_id = todo_id
+        self.refresh_todos()
+
+    def _begin_add_subtask(self, todo_id: str) -> None:
+        self._expanded_todo_ids.add(todo_id)
+        self._editing_subtask = ("", "")
+        self._adding_subtask_todo_id = todo_id
+        self._scroll_to_todo_id = todo_id
+        self.refresh_todos()
+
+    def _submit_new_subtask(self, todo_id: str, raw_text: str, keep_open: bool = True) -> None:
+        added = self._store.add_subtask(todo_id, raw_text)
+        if added is not None and keep_open:
+            self._expanded_todo_ids.add(todo_id)
+            self._adding_subtask_todo_id = todo_id
+            self._scroll_to_todo_id = todo_id
+        else:
+            self._adding_subtask_todo_id = ""
+        QTimer.singleShot(0, self.refresh_todos)
+
+    def _close_add_subtask(self) -> None:
+        self._adding_subtask_todo_id = ""
+        QTimer.singleShot(0, self.refresh_todos)
+
+    def _toggle_subtask(self, todo_id: str, sub_id: str) -> None:
+        self._store.toggle_subtask(todo_id, sub_id)
+        QTimer.singleShot(0, self.refresh_todos)
+
+    def _begin_edit_subtask(self, todo_id: str, sub_id: str) -> None:
+        self._adding_subtask_todo_id = ""
+        self._editing_subtask = (todo_id, sub_id)
+        self.refresh_todos()
+
+    def _commit_edit_subtask(self, todo_id: str, sub_id: str, new_txt: str) -> None:
+        self._editing_subtask = ("", "")
+        self._store.update_subtask(todo_id, sub_id, new_txt)
+        QTimer.singleShot(0, self.refresh_todos)
+
+    def _cancel_edit_subtask(self) -> None:
+        self._editing_subtask = ("", "")
+        QTimer.singleShot(0, self.refresh_todos)
+
+    def _delete_subtask(self, todo_id: str, sub_id: str) -> None:
+        self._store.delete_subtask(todo_id, sub_id)
+        QTimer.singleShot(0, self.refresh_todos)
+
     def _toggle_done_expanded(self) -> None:
         self._done_expanded = not self._done_expanded
         self._done_chevron.set_expanded(self._done_expanded)
@@ -2161,6 +2438,13 @@ class _RunningTodoPanel(QWidget):
             ch = self._todo_list_layout.takeAt(0)
             w = ch.widget()
             if w is not None:
+                # Disarm inline editors before unparenting so focusOut doesn't trigger re-entrant rebuilds.
+                for ed in w.findChildren(_SubtaskAddLine):
+                    ed._closed = True
+                    ed.blockSignals(True)
+                for ed in w.findChildren(_InlineEditLine):
+                    ed._done = True
+                    ed.blockSignals(True)
                 w.hide()
                 w.setParent(None)
                 w.deleteLater()
@@ -2173,9 +2457,11 @@ class _RunningTodoPanel(QWidget):
             empty = QLabel("今天还没有 Todo，在上方输入回车添加～")
             empty.setStyleSheet("color: #64748B; font-size: 11px; padding: 6px 2px; background: transparent;")
             self._todo_list_layout.addWidget(empty)
+            empty.show()
             self._todo_list_layout.addStretch()
             return
 
+        scroll_target: Optional[QWidget] = None
         ordered = self._store.ordered_todos()
         for item in ordered:
             tid = str(item.get("id") or "")
@@ -2184,18 +2470,27 @@ class _RunningTodoPanel(QWidget):
             due = str(item.get("due_hhmm") or "")
             is_carry = str(item.get("created_date") or today) < today
             is_editing = (tid == self._editing_todo_id)
+            subtasks = self._store._normalize_subtasks(item.get("subtasks"))
+            is_expanded = (tid in self._expanded_todo_ids) or (tid == self._adding_subtask_todo_id) or (
+                self._editing_subtask[0] == tid
+            )
+            sub_done_cnt = sum(1 for st in subtasks if st["done"])
 
             row = _DraggableRow(
                 kind="todo",
                 item_id=tid,
                 style_css="QFrame { background: rgba(15, 23, 42, 180); border: none; border-radius: 7px; }",
-                drag_enabled=not is_editing,
+                drag_enabled=not is_editing and tid != self._adding_subtask_todo_id and self._editing_subtask[0] != tid,
             )
-            row.setToolTip("双击编辑（支持改 HH:MM 提醒时间）· 按住拖动排序或移到 Running / Ideas")
+            row.setToolTip("双击标题编辑 · 点击子步骤图标拆分步骤 · 按住拖动排序或移到 Running / Ideas")
             row.edit_requested.connect(lambda _id=tid: self._begin_edit_todo(_id))
-            r_lay = QHBoxLayout(row)
-            r_lay.setContentsMargins(6, 6, 5, 6)
-            r_lay.setSpacing(6)
+            card_lay = QVBoxLayout(row)
+            card_lay.setContentsMargins(6, 6, 5, 6)
+            card_lay.setSpacing(4)
+
+            r_lay = QHBoxLayout()
+            r_lay.setContentsMargins(0, 0, 0, 0)
+            r_lay.setSpacing(5)
 
             grip = _DragGrip("#475569")
             r_lay.addWidget(grip, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -2249,8 +2544,13 @@ class _RunningTodoPanel(QWidget):
                 )
                 r_lay.addWidget(row_alarm, 0, Qt.AlignmentFlag.AlignTop)
 
+            if not is_editing and not is_done:
+                sub_btn = _SubtaskIconBtn(has_items=bool(subtasks))
+                sub_btn.clicked.connect(lambda _=False, _id=tid: self._begin_add_subtask(_id))
+                r_lay.addWidget(sub_btn, 0, Qt.AlignmentFlag.AlignTop)
+
             del_btn = QPushButton("×")
-            del_btn.setFixedSize(20, 20)
+            del_btn.setFixedSize(18, 20)
             del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             del_btn.setToolTip("直接删除（不放入 Done）")
             del_btn.setStyleSheet(
@@ -2259,11 +2559,157 @@ class _RunningTodoPanel(QWidget):
             )
             del_btn.clicked.connect(lambda _=False, _id=tid: (self._store.delete_todo(_id), self.refresh_todos()))
             r_lay.addWidget(del_btn, 0, Qt.AlignmentFlag.AlignTop)
+            card_lay.addLayout(r_lay)
+
+            # --- Subtask progress bar & collapsible sub-list ---
+            if subtasks or tid == self._adding_subtask_todo_id:
+                sub_bar = QHBoxLayout()
+                sub_bar.setContentsMargins(20, 0, 2, 0)
+                sub_bar.setSpacing(6)
+
+                if subtasks:
+                    all_done = sub_done_cnt == len(subtasks)
+                    pill_fg = "#6EE7B7" if all_done else "#94A3B8"
+                    pill_bg = "rgba(6, 95, 70, 145)" if all_done else "rgba(51, 65, 85, 165)"
+                    tog = QFrame()
+                    tog.setCursor(Qt.CursorShape.PointingHandCursor)
+                    tog.setToolTip("点击展开 / 收起子步骤")
+                    tog.setStyleSheet(f"QFrame {{ background: {pill_bg}; border: none; border-radius: 5px; }}")
+                    tl = QHBoxLayout(tog)
+                    tl.setContentsMargins(5, 1, 6, 1)
+                    tl.setSpacing(4)
+                    chev = _Chevron(expanded=is_expanded, color_hex=pill_fg)
+                    tl.addWidget(chev, 0, Qt.AlignmentFlag.AlignVCenter)
+                    cnt_lbl = QLabel(f"{sub_done_cnt}/{len(subtasks)}")
+                    cnt_lbl.setStyleSheet(f"color: {pill_fg}; font-size: 9px; font-weight: 600; background: transparent; border: none;")
+                    cnt_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+                    tl.addWidget(cnt_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+                    def _on_tog_press(ev) -> None:
+                        ev.accept()
+
+                    def _on_tog_release(ev, _id=tid) -> None:
+                        if ev.button() == Qt.MouseButton.LeftButton:
+                            self._toggle_todo_expanded(_id)
+                            ev.accept()
+
+                    tog.mousePressEvent = _on_tog_press
+                    tog.mouseReleaseEvent = _on_tog_release
+                    sub_bar.addWidget(tog, 0, Qt.AlignmentFlag.AlignVCenter)
+
+                    # Mini progress track
+                    track = QFrame()
+                    track.setFixedSize(46, 3)
+                    track.setStyleSheet("background: rgba(51, 65, 85, 190); border: none; border-radius: 1px;")
+                    fill_w = int(round(46 * (sub_done_cnt / max(1, len(subtasks)))))
+                    if fill_w > 0:
+                        fill = QFrame(track)
+                        fill.setGeometry(0, 0, fill_w, 3)
+                        fill.setStyleSheet(
+                            f"background: {'#10B981' if all_done else '#34D399'}; border: none; border-radius: 1px;"
+                        )
+                    sub_bar.addWidget(track, 0, Qt.AlignmentFlag.AlignVCenter)
+
+                sub_bar.addStretch()
+                if is_expanded and tid != self._adding_subtask_todo_id:
+                    add_step_btn = QPushButton("+ 子步骤")
+                    add_step_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                    add_step_btn.setFixedHeight(17)
+                    add_step_btn.setStyleSheet(
+                        "QPushButton { color: #94A3B8; background: transparent; border: none;"
+                        "border-radius: 4px; padding: 0 4px; font-size: 9px; }"
+                        "QPushButton:hover { color: #6EE7B7; background: rgba(52, 211, 153, 28); }"
+                    )
+                    add_step_btn.clicked.connect(lambda _=False, _id=tid: self._begin_add_subtask(_id))
+                    sub_bar.addWidget(add_step_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+                card_lay.addLayout(sub_bar)
+
+            if is_expanded:
+                sub_wrap = QVBoxLayout()
+                sub_wrap.setContentsMargins(20, 1, 0, 1)
+                sub_wrap.setSpacing(3)
+                for st in subtasks:
+                    sid = st["id"]
+                    st_done = st["done"]
+                    st_text = st["text"]
+                    is_st_edit = (self._editing_subtask == (tid, sid))
+
+                    srow = _SubtaskRow()
+                    srow.edit_requested.connect(lambda _tid=tid, _sid=sid: self._begin_edit_subtask(_tid, _sid))
+                    s_lay = QHBoxLayout(srow)
+                    s_lay.setContentsMargins(6, 3, 4, 3)
+                    s_lay.setSpacing(5)
+
+                    scb = _RoundCheck(
+                        checked=st_done,
+                        accent_hex="#10B981",
+                        border_hex="#64748B",
+                        size=12,
+                    )
+                    scb.setToolTip("标记完成 / 未完成")
+                    scb.clicked.connect(lambda _tid=tid, _sid=sid: self._toggle_subtask(_tid, _sid))
+                    s_lay.addWidget(scb, 0, Qt.AlignmentFlag.AlignVCenter)
+
+                    if is_st_edit:
+                        sed = _InlineEditLine(st_text, border_hex="#34D399")
+                        sed.setFixedHeight(20)
+                        sed.committed.connect(
+                            lambda val, _tid=tid, _sid=sid: self._commit_edit_subtask(_tid, _sid, val)
+                        )
+                        sed.canceled.connect(self._cancel_edit_subtask)
+                        s_lay.addWidget(sed, 1)
+                    else:
+                        slbl = QLabel(st_text)
+                        slbl.setWordWrap(True)
+                        s_color = "#64748B" if st_done else "#CBD5E1"
+                        s_deco = "text-decoration: line-through;" if st_done else ""
+                        slbl.setStyleSheet(
+                            f"color: {s_color}; font-size: 11px; background: transparent; border: none; {s_deco}"
+                        )
+                        slbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+                        s_lay.addWidget(slbl, 1)
+
+                    sdel = QPushButton("×")
+                    sdel.setFixedSize(16, 16)
+                    sdel.setCursor(Qt.CursorShape.PointingHandCursor)
+                    sdel.setToolTip("删除子步骤")
+                    sdel.setStyleSheet(
+                        "QPushButton { color: #64748B; background: transparent; border: none; font-size: 12px; }"
+                        "QPushButton:hover { color: #F87171; }"
+                    )
+                    sdel.clicked.connect(lambda _=False, _tid=tid, _sid=sid: self._delete_subtask(_tid, _sid))
+                    s_lay.addWidget(sdel, 0, Qt.AlignmentFlag.AlignTop)
+                    sub_wrap.addWidget(srow)
+
+                if tid == self._adding_subtask_todo_id:
+                    add_ed = _SubtaskAddLine()
+                    add_ed.submitted.connect(lambda val, _tid=tid: self._submit_new_subtask(_tid, val, keep_open=True))
+                    add_ed.closed.connect(self._close_add_subtask)
+                    sub_wrap.addWidget(add_ed)
+                card_lay.addLayout(sub_wrap)
 
             self._todo_list_layout.addWidget(row)
+            row.show()
+            if tid == self._scroll_to_todo_id:
+                scroll_target = row
 
         self._todo_list_layout.addStretch()
         self._todo_list_layout.activate()
+        if self._scroll_to_todo_id:
+            target_id = self._scroll_to_todo_id
+            align_bottom = (target_id == self._adding_subtask_todo_id)
+            self._scroll_to_todo_id = ""
+            if scroll_target is not None:
+                def _scroll_to(_id: str = target_id, _bot: bool = align_bottom) -> None:
+                    for i in range(self._todo_list_layout.count()):
+                        w = self._todo_list_layout.itemAt(i).widget()
+                        if isinstance(w, _DraggableRow) and w.item_id == _id:
+                            if _bot:
+                                self._todo_scroll.ensureWidgetVisible(w, 0, 4)
+                            else:
+                                self._todo_scroll.verticalScrollBar().setValue(max(0, w.y() - 2))
+                            break
+                QTimer.singleShot(0, _scroll_to)
 
     def refresh_done(self) -> None:
         while self._done_list_layout.count():
