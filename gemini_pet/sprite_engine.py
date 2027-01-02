@@ -535,8 +535,9 @@ class SpriteEngine:
             if self._reaction_key == "dangle":
                 vx = max(-1.0, min(1.0, self._dangle_drag_x / max(dt * 850.0, 1e-4)))
                 self._dangle_drag_x = 0.0
-                # Pure drag-velocity pendulum: hangs still when held stationary, sways and settles on release of motion.
-                target_deg = max(-14.0, min(14.0, -vx * 14.0))
+                # In Qt (+x right, +y down), positive clockwise rotation swings the bottom (below pivot) to the LEFT,
+                # so +vx (drag right) -> positive angle (lags left) and -vx (drag left) -> negative angle (lags right).
+                target_deg = max(-14.0, min(14.0, vx * 14.0))
                 steps = max(1, math.ceil(dt * 120))
                 h = dt / steps
                 omega = 10.0
