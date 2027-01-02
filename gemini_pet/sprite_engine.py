@@ -102,7 +102,6 @@ class SpriteEngine:
         self._dangle_drag_x = 0.0
         self._dangle_angle = 0.0
         self._dangle_vel = 0.0
-        self._dangle_time = 0.0
         self._load_sprites()
 
     def _load_sprites(self) -> None:
@@ -329,7 +328,6 @@ class SpriteEngine:
             self._dangle_drag_x = 0.0
             self._dangle_angle = 0.0
             self._dangle_vel = 0.0
-            self._dangle_time = 0.0
 
         if key == "pat_head":
             self._spawn_zone_sparkles(y_offset=-62.0, count=6, colors=["#FBBF24", "#F472B6", "#A78BFA"])
@@ -530,21 +528,19 @@ class SpriteEngine:
             self._dangle_drag_x = 0.0
             self._dangle_angle = 0.0
             self._dangle_vel = 0.0
-            self._dangle_time = 0.0
         if self._mode == "reaction":
             rframes = self._reactions.get(self._reaction_key, [])
             rfps = self._reaction_fps.get(self._reaction_key, 12.0)
             rdur = len(rframes) / max(rfps, 1.0) if rframes else 0.0
             if self._reaction_key == "dangle":
-                self._dangle_time += dt
                 vx = max(-1.0, min(1.0, self._dangle_drag_x / max(dt * 850.0, 1e-4)))
                 self._dangle_drag_x = 0.0
-                # Gentle suspended pendulum sway plus inertia lag from horizontal dragging.
-                target_deg = max(-14.0, min(14.0, -vx * 13.0 + 4.8 * math.sin(self._dangle_time * 4.6)))
+                # Pure drag-velocity pendulum: hangs still when held stationary, sways and settles on release of motion.
+                target_deg = max(-14.0, min(14.0, -vx * 14.0))
                 steps = max(1, math.ceil(dt * 120))
                 h = dt / steps
                 omega = 10.0
-                zeta = 0.32
+                zeta = 0.34
                 for _ in range(steps):
                     acc = (omega ** 2) * (target_deg - self._dangle_angle) - 2.0 * zeta * omega * self._dangle_vel
                     self._dangle_vel += h * acc
@@ -553,7 +549,6 @@ class SpriteEngine:
                 self._dangle_drag_x = 0.0
                 self._dangle_angle = 0.0
                 self._dangle_vel = 0.0
-                self._dangle_time = 0.0
             if not rframes or rdur <= 0.0:
                 self._mode = "loop"
             else:
@@ -576,7 +571,6 @@ class SpriteEngine:
                     self._dangle_drag_x = 0.0
                     self._dangle_angle = 0.0
                     self._dangle_vel = 0.0
-                    self._dangle_time = 0.0
                     self._current_state = "idle"
                     self._anim_clock = 0.0
                     self._mode = "loop"
