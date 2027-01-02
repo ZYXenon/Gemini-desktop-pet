@@ -102,6 +102,17 @@ class SpriteEngine:
         self._dangle_drag_x = 0.0
         self._dangle_angle = 0.0
         self._dangle_vel = 0.0
+        self._dangle_lift = 0.0
+        self._dangle_lift_vel = 0.0
+        self._dangle_phase = "none"  # none | lift | hold | drop
+        self._dangle_trans_age = 0.0
+        self._dangle_trans_dur = 0.14
+        self._dangle_prev_state = "idle"
+        self._dangle_prev_clock = 0.0
+        self._dangle_prev_bridge_key = ""
+        self._dangle_prev_bridge_clock = 0.0
+        self._dangle_land_age = 1.0
+        self._dangle_land_dur = 0.24
         self._load_sprites()
 
     def _load_sprites(self) -> None:
@@ -317,7 +328,18 @@ class SpriteEngine:
         if self._mode == "reaction" and self._reaction_key == key and hold:
             self._reaction_hold = True
             self._reaction_release_pending = False
+            if key == "dangle" and self._dangle_phase == "drop":
+                # Caught mid-air before landing -> smoothly lift back up from current height/angle.
+                self._dangle_phase = "lift"
+                self._dangle_trans_age = 0.0
+                self._dangle_trans_dur = 0.10
             return True
+
+        prev_mode = self._mode
+        prev_state = self._current_state
+        prev_clock = self._anim_clock
+        prev_bridge_key = self._bridge_key if prev_mode == "bridge" else ""
+        prev_bridge_clock = self._bridge_clock if prev_mode == "bridge" else 0.0
 
         self._mode = "reaction"
         self._reaction_key = key
@@ -328,6 +350,16 @@ class SpriteEngine:
             self._dangle_drag_x = 0.0
             self._dangle_angle = 0.0
             self._dangle_vel = 0.0
+            self._dangle_lift = 0.0
+            self._dangle_lift_vel = 0.0
+            self._dangle_phase = "lift"
+            self._dangle_trans_age = 0.0
+            self._dangle_trans_dur = 0.14
+            self._dangle_prev_state = prev_state
+            self._dangle_prev_clock = prev_clock
+            self._dangle_prev_bridge_key = prev_bridge_key
+            self._dangle_prev_bridge_clock = prev_bridge_clock
+            self._dangle_land_age = 1.0
 
         if key == "pat_head":
             self._spawn_zone_sparkles(y_offset=-62.0, count=6, colors=["#FBBF24", "#F472B6", "#A78BFA"])
@@ -343,6 +375,11 @@ class SpriteEngine:
             return
         self._reaction_hold = False
         self._reaction_release_pending = True
+        if self._reaction_key == "dangle" and self._dangle_phase != "drop":
+            self._dangle_phase = "drop"
+            self._dangle_trans_age = 0.0
+            self._dangle_trans_dur = 0.18
+            self._dangle_drop_start_lift = self._dangle_lift
 
     def _spawn_zone_sparkles(self, y_offset: float, count: int, colors: List[str]) -> None:
         qcols = [QColor(c) for c in colors]
@@ -524,10 +561,15 @@ class SpriteEngine:
             self._begin_switch(self._target_state)
 
         # Advance physical state machine
+        if self._dangle_land_age < self._dangle_land_dur:
+            self._dangle_land_age = min(self._dangle_land_dur, self._dangle_land_age + dt)
         if self._mode != "reaction":
             self._dangle_drag_x = 0.0
             self._dangle_angle = 0.0
             self._dangle_vel = 0.0
+            self._dangle_lift = 0.0
+            self._dangle_lift_vel = 0.0
+            self._dangle_phase = "none"
         if self._mode == "reaction":
             rframes = self._reactions.get(self._reaction_key, [])
             rfps = self._reaction_fps.get(self._reaction_key, 12.0)
@@ -535,13 +577,33 @@ class SpriteEngine:
             if self._reaction_key == "dangle":
                 vx = max(-1.0, min(1.0, self._dangle_drag_x / max(dt * 850.0, 1e-4)))
                 self._dangle_drag_x = 0.0
-                # In Qt (+x right, +y down), positive clockwise rotation swings the bottom (below pivot) to the LEFT,
-                # so +vx (drag right) -> positive angle (lags left) and -vx (drag left) -> negative angle (lags right).
-                target_deg = max(-14.0, min(14.0, vx * 14.0))
+                if self._dangle_phase == "drop":
+                    self._dangle_trans_age += dt
+                    t_drop = min(1.0, self._dangle_trans_age / max(self._dangle_trans_dur, 1e-4))
+                    # Gravity-like ease-in descent back down to the ground baseline.
+                    start_lift = getattr(self, "_dangle_drop_start_lift", self._dangle_lift)
+                    self._dangle_lift = start_lift * (1.0 - t_drop * t_drop)
+                    target_deg = 0.0
+                else:
+                    if self._dangle_phase == "lift":
+                        self._dangle_trans_age += dt
+                        if self._dangle_trans_age >= self._dangle_trans_dur:
+                            self._dangle_phase = "hold"
+                    # Lift Gemi clearly off the ground while scruff-carried (within top margin).
+                    target_lift = 14.0
+                    l_steps = max(1, math.ceil(dt * 120))
+                    lh = dt / l_steps
+                    for _ in range(l_steps):
+                        l_acc = (18.0 ** 2) * (target_lift - self._dangle_lift) - 2.0 * 0.65 * 18.0 * self._dangle_lift_vel
+                        self._dangle_lift_vel += lh * l_acc
+                        self._dangle_lift += lh * self._dangle_lift_vel
+                    # In Qt (+x right, +y down), positive clockwise rotation swings the bottom (below pivot) to the LEFT,
+                    # so +vx (drag right) -> positive angle (lags left) and -vx (drag left) -> negative angle (lags right).
+                    target_deg = max(-14.0, min(14.0, vx * 14.0))
                 steps = max(1, math.ceil(dt * 120))
                 h = dt / steps
                 omega = 10.0
-                zeta = 0.34
+                zeta = 0.42 if self._dangle_phase == "drop" else 0.34
                 for _ in range(steps):
                     acc = (omega ** 2) * (target_deg - self._dangle_angle) - 2.0 * zeta * omega * self._dangle_vel
                     self._dangle_vel += h * acc
@@ -550,6 +612,9 @@ class SpriteEngine:
                 self._dangle_drag_x = 0.0
                 self._dangle_angle = 0.0
                 self._dangle_vel = 0.0
+                self._dangle_lift = 0.0
+                self._dangle_lift_vel = 0.0
+                self._dangle_phase = "none"
             if not rframes or rdur <= 0.0:
                 self._mode = "loop"
             else:
@@ -564,14 +629,36 @@ class SpriteEngine:
                         if self._reaction_clock >= loop_end and loop_end > loop_start:
                             span = loop_end - loop_start
                             self._reaction_clock = loop_start + ((self._reaction_clock - loop_start) % span)
-                elif (self._reaction_release_pending and self._reaction_key == "dangle") or self._reaction_clock >= rdur:
-                    # Clip ended (or drag released from full-loop dangle) -> resume target state cleanly!
+                elif self._reaction_key == "dangle":
+                    # Continue looping frames cleanly while descending, then trigger landing squash.
+                    self._reaction_clock = self._reaction_clock % rdur
+                    if self._dangle_phase == "drop" and self._dangle_trans_age >= self._dangle_trans_dur:
+                        self._reaction_key = ""
+                        self._reaction_clock = 0.0
+                        self._reaction_release_pending = False
+                        self._dangle_drag_x = 0.0
+                        self._dangle_angle = 0.0
+                        self._dangle_vel = 0.0
+                        self._dangle_lift = 0.0
+                        self._dangle_lift_vel = 0.0
+                        self._dangle_phase = "none"
+                        self._dangle_land_age = 0.0
+                        self._current_state = self._target_state if self._target_state in self._animations else "idle"
+                        self._anim_clock = 0.0
+                        self._mode = "loop"
+                        if self._target_state != self._current_state:
+                            self._begin_switch(self._target_state)
+                elif self._reaction_clock >= rdur:
+                    # Clip ended cleanly -> resume target state seamlessly!
                     self._reaction_key = ""
                     self._reaction_clock = 0.0
                     self._reaction_release_pending = False
                     self._dangle_drag_x = 0.0
                     self._dangle_angle = 0.0
                     self._dangle_vel = 0.0
+                    self._dangle_lift = 0.0
+                    self._dangle_lift_vel = 0.0
+                    self._dangle_phase = "none"
                     self._current_state = "idle"
                     self._anim_clock = 0.0
                     self._mode = "loop"
@@ -814,7 +901,9 @@ class SpriteEngine:
         ox, oy, sx, sy, rot = self._compute_transform(state, scale)
         accent = self._display_accent
 
-        # 1. Soft ambient ground shadow (shrinks subtly as mascot hops higher)
+        # 1. Soft ambient ground shadow (shrinks subtly as mascot hops or is lifted higher)
+        is_dangle = self._mode == "reaction" and self._reaction_key == "dangle"
+        lift_norm = max(0.0, min(1.0, self._dangle_lift / 14.0)) if is_dangle else 0.0
         hop_ratio = max(0.55, min(1.12, 1.0 + oy / (65.0 * max(scale, 0.5))))
         shadow_w = 88.0 * scale * hop_ratio
         if state in self._animations:
@@ -822,8 +911,12 @@ class SpriteEngine:
             ox = self._smooth_dx * 3.0 * scale
             oy = 0.0
             shadow_w = 90.0 * scale
-        shadow_h = 16.0 * scale * hop_ratio
-        shadow_color = QColor(15, 23, 42, 62 if is_hovered else 46)
+        if is_dangle:
+            shadow_w *= 1.0 - 0.24 * lift_norm
+        shadow_h = 16.0 * scale * hop_ratio * (1.0 - 0.22 * lift_norm)
+        base_alpha = 62 if is_hovered else 46
+        shadow_alpha = int(round(base_alpha * (1.0 - 0.35 * lift_norm)))
+        shadow_color = QColor(15, 23, 42, shadow_alpha)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(shadow_color)
         painter.drawEllipse(QRectF(center_x + ox * 0.35 - shadow_w / 2, baseline_y - shadow_h / 2, shadow_w, shadow_h))
@@ -867,6 +960,12 @@ class SpriteEngine:
                 oy -= abs(math.sin(p * math.pi)) * 10.0 * scale
                 sx *= 1.0 - bounce * 0.10
                 sy *= 1.0 + bounce * 0.12
+            if self._dangle_land_age < self._dangle_land_dur and self._mode != "reaction":
+                # Soft damped squish-and-settle right as Gemi's feet touch the ground.
+                lp = self._dangle_land_age / max(self._dangle_land_dur, 1e-4)
+                squish = math.sin(lp * math.pi * 2.0) * ((1.0 - lp) ** 1.35)
+                sy *= 1.0 - squish * 0.075
+                sx *= 1.0 + squish * 0.055
         elif render_state in self._animations or ("idle" in self._animations and render_state != "sleeping"):
             if render_state == "idle":
                 ox *= 0.35
@@ -885,11 +984,18 @@ class SpriteEngine:
             return self._pixmaps.get(st_key) or self._pixmaps.get("idle")
 
         painter.save()
-        if self._mode == "reaction" and self._reaction_key == "dangle":
-            # Pendulum swing pivoted near the crown/collar so the whole scruff-lifted chibi sways naturally.
+        if is_dangle:
+            # Lift off the ground and pendulum-swing around the collar pivot while scruff-carried.
+            lift_px = self._dangle_lift * scale
+            t_stretch = 0.0
+            if self._dangle_phase == "lift":
+                u = min(1.0, self._dangle_trans_age / max(self._dangle_trans_dur, 1e-4))
+                t_stretch = math.sin(u * math.pi)
             pivot_y = -135.0 * scale
-            painter.translate(center_x, baseline_y + pivot_y)
+            painter.translate(center_x, baseline_y - lift_px + pivot_y)
             painter.rotate(self._dangle_angle)
+            if t_stretch > 0.0:
+                painter.scale(1.0 - 0.03 * t_stretch, 1.0 + 0.045 * t_stretch)
             painter.translate(0.0, -pivot_y)
         else:
             painter.translate(center_x + ox, baseline_y + oy)
@@ -903,7 +1009,40 @@ class SpriteEngine:
             rfps = self._reaction_fps.get(self._reaction_key, 12.0)
             ridx = min(len(rframes) - 1, int(max(0.0, self._reaction_clock) * rfps))
             rpm = rframes[ridx]
-            if rpm is not None and not rpm.isNull():
+            if is_dangle and self._dangle_phase in ("lift", "drop"):
+                t_norm = max(0.0, min(1.0, self._dangle_trans_age / max(self._dangle_trans_dur, 1e-4)))
+                blend = t_norm * t_norm * (3.0 - 2.0 * t_norm)
+                if self._dangle_phase == "lift":
+                    if self._dangle_prev_bridge_key and self._dangle_prev_bridge_key in self._transitions:
+                        bframes = self._transitions[self._dangle_prev_bridge_key]
+                        bfps = self._transition_fps.get(self._dangle_prev_bridge_key, 12.0)
+                        bidx = min(len(bframes) - 1, int(max(0.0, self._dangle_prev_bridge_clock) * bfps))
+                        from_pm = bframes[bidx]
+                    else:
+                        from_pm = _frame_for(self._dangle_prev_state, self._dangle_prev_clock)
+                    to_pm = rpm
+                else:
+                    from_pm = rpm
+                    to_pm = _frame_for(self._target_state, 0.0)
+                # Keep one layer opaque at all times so overlapping silhouettes never turn gray/translucent.
+                if from_pm is not None and not from_pm.isNull() and to_pm is not None and not to_pm.isNull():
+                    if blend < 0.5:
+                        painter.drawPixmap(target, from_pm, QRectF(from_pm.rect()))
+                        painter.save()
+                        painter.setOpacity(blend * 2.0)
+                        painter.drawPixmap(target, to_pm, QRectF(to_pm.rect()))
+                        painter.restore()
+                    else:
+                        painter.drawPixmap(target, to_pm, QRectF(to_pm.rect()))
+                        painter.save()
+                        painter.setOpacity((1.0 - blend) * 2.0)
+                        painter.drawPixmap(target, from_pm, QRectF(from_pm.rect()))
+                        painter.restore()
+                elif to_pm is not None and not to_pm.isNull():
+                    painter.drawPixmap(target, to_pm, QRectF(to_pm.rect()))
+                elif from_pm is not None and not from_pm.isNull():
+                    painter.drawPixmap(target, from_pm, QRectF(from_pm.rect()))
+            elif rpm is not None and not rpm.isNull():
                 painter.drawPixmap(target, rpm, QRectF(rpm.rect()))
         elif self._mode == "bridge" and self._bridge_key in self._transitions:
             bframes = self._transitions[self._bridge_key]
