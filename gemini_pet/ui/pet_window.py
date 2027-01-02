@@ -1195,6 +1195,7 @@ class GeminiPetWindow(QWidget):
                 self.engine.trigger_reaction("dangle", hold=True)
             if rig:
                 rig.drag(delta.x() / self._scale, delta.y() / self._scale)
+            self.engine.add_drag_impulse(delta.x() / max(self._scale, 0.25))
             self.move(event.globalPosition().toPoint() - self._drag_offset)
             if self.bubble.isVisible():
                 self.bubble.reposition(self._anchor_top_center())

@@ -99,6 +99,10 @@ class SpriteEngine:
         self._follow_cursor = True
         self._smooth_dx = 0.0
         self._smooth_dy = 0.0
+        self._dangle_drag_x = 0.0
+        self._dangle_angle = 0.0
+        self._dangle_vel = 0.0
+        self._dangle_time = 0.0
         self._load_sprites()
 
     def _load_sprites(self) -> None:
@@ -272,6 +276,10 @@ class SpriteEngine:
         self._cursor_rel = cursor_rel
         self._follow_cursor = bool(follow_cursor)
 
+    def add_drag_impulse(self, dx: float) -> None:
+        """Accumulate horizontal drag delta (logical px) for the dangle pendulum sway."""
+        self._dangle_drag_x += float(dx)
+
     def has_reaction(self, key: str) -> bool:
         return bool(self._reactions.get(key))
 
@@ -317,6 +325,11 @@ class SpriteEngine:
         self._reaction_clock = 0.0
         self._reaction_hold = bool(hold)
         self._reaction_release_pending = False
+        if key == "dangle":
+            self._dangle_drag_x = 0.0
+            self._dangle_angle = 0.0
+            self._dangle_vel = 0.0
+            self._dangle_time = 0.0
 
         if key == "pat_head":
             self._spawn_zone_sparkles(y_offset=-62.0, count=6, colors=["#FBBF24", "#F472B6", "#A78BFA"])
@@ -513,10 +526,34 @@ class SpriteEngine:
             self._begin_switch(self._target_state)
 
         # Advance physical state machine
+        if self._mode != "reaction":
+            self._dangle_drag_x = 0.0
+            self._dangle_angle = 0.0
+            self._dangle_vel = 0.0
+            self._dangle_time = 0.0
         if self._mode == "reaction":
             rframes = self._reactions.get(self._reaction_key, [])
             rfps = self._reaction_fps.get(self._reaction_key, 12.0)
             rdur = len(rframes) / max(rfps, 1.0) if rframes else 0.0
+            if self._reaction_key == "dangle":
+                self._dangle_time += dt
+                vx = max(-1.0, min(1.0, self._dangle_drag_x / max(dt * 850.0, 1e-4)))
+                self._dangle_drag_x = 0.0
+                # Gentle suspended pendulum sway plus inertia lag from horizontal dragging.
+                target_deg = max(-14.0, min(14.0, -vx * 13.0 + 4.8 * math.sin(self._dangle_time * 4.6)))
+                steps = max(1, math.ceil(dt * 120))
+                h = dt / steps
+                omega = 10.0
+                zeta = 0.32
+                for _ in range(steps):
+                    acc = (omega ** 2) * (target_deg - self._dangle_angle) - 2.0 * zeta * omega * self._dangle_vel
+                    self._dangle_vel += h * acc
+                    self._dangle_angle += h * self._dangle_vel
+            else:
+                self._dangle_drag_x = 0.0
+                self._dangle_angle = 0.0
+                self._dangle_vel = 0.0
+                self._dangle_time = 0.0
             if not rframes or rdur <= 0.0:
                 self._mode = "loop"
             else:
@@ -536,6 +573,10 @@ class SpriteEngine:
                     self._reaction_key = ""
                     self._reaction_clock = 0.0
                     self._reaction_release_pending = False
+                    self._dangle_drag_x = 0.0
+                    self._dangle_angle = 0.0
+                    self._dangle_vel = 0.0
+                    self._dangle_time = 0.0
                     self._current_state = "idle"
                     self._anim_clock = 0.0
                     self._mode = "loop"
@@ -849,9 +890,16 @@ class SpriteEngine:
             return self._pixmaps.get(st_key) or self._pixmaps.get("idle")
 
         painter.save()
-        painter.translate(center_x + ox, baseline_y + oy)
-        painter.rotate(rot)
-        painter.scale(sx, sy)
+        if self._mode == "reaction" and self._reaction_key == "dangle":
+            # Pendulum swing pivoted near the crown/collar so the whole scruff-lifted chibi sways naturally.
+            pivot_y = -135.0 * scale
+            painter.translate(center_x, baseline_y + pivot_y)
+            painter.rotate(self._dangle_angle)
+            painter.translate(0.0, -pivot_y)
+        else:
+            painter.translate(center_x + ox, baseline_y + oy)
+            painter.rotate(rot)
+            painter.scale(sx, sy)
 
         if self.idle_rig:
             self.idle_rig.paint(painter, target)
