@@ -1145,6 +1145,8 @@ class GeminiPetWindow(QWidget):
         if event.type() in (QEvent.Type.UngrabMouse, QEvent.Type.Hide) and getattr(self, "_dragging", False):
             self._dragging = False
             self._pressed_zone = None
+            if self._drag_moved:
+                self.engine.release_reaction("dangle")
             if self.engine.rig:
                 self.engine.rig.release(dragged=True)
         return super().event(event)
@@ -1190,6 +1192,7 @@ class GeminiPetWindow(QWidget):
                 self._drag_moved = True
                 if self.engine.rig:
                     self.engine.rig.release(dragged=True)
+                self.engine.trigger_reaction("dangle", hold=True)
             if rig:
                 rig.drag(delta.x() / self._scale, delta.y() / self._scale)
             self.move(event.globalPosition().toPoint() - self._drag_offset)
@@ -1210,6 +1213,7 @@ class GeminiPetWindow(QWidget):
                 self.engine.rig.release()
             self.setCursor(Qt.CursorShape.OpenHandCursor if not self._lock_position else Qt.CursorShape.PointingHandCursor)
             if self._drag_moved:
+                self.engine.release_reaction("dangle")
                 self._clamp_to_screen()
                 self._save_position()
                 if self.bubble.isVisible():

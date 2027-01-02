@@ -31,7 +31,7 @@ class Particle:
 
 
 TRANSITION_KEYS = ("idle_to_sleeping", "sleeping_to_idle")
-REACTION_KEYS = ("pat_head", "poke_cheek")
+REACTION_KEYS = ("pat_head", "poke_cheek", "dangle")
 
 
 def draw_four_point_star(painter: QPainter, cx: float, cy: float, radius: float, color: QColor, rotation_deg: float = 0.0) -> None:
@@ -198,7 +198,7 @@ class SpriteEngine:
                 self._transitions[key] = loaded_frames
                 self._transition_fps[key] = max(4.0, min(60.0, loaded_fps))
 
-        # 5. Load interactive one-shot reaction clips (pat_head / poke_cheek)
+        # 5. Load interactive reaction clips (pat_head / poke_cheek / dangle)
         for key in REACTION_KEYS:
             loaded_frames = []
             loaded_fps = 12.0
@@ -297,7 +297,7 @@ class SpriteEngine:
         return "body"
 
     def trigger_reaction(self, key: str, hold: bool = False) -> bool:
-        """Play a real frame-by-frame reaction clip ('pat_head' / 'poke_cheek').
+        """Play a real frame-by-frame reaction clip ('pat_head' / 'poke_cheek' / 'dangle').
 
         Returns True if the dedicated clip started; False if missing (caller falls back to trigger_pat).
         """
@@ -305,7 +305,7 @@ class SpriteEngine:
         if not frames:
             return False
         # Do not interrupt sleeping with head-pat/poke; sleeping click wakes up naturally first
-        if self._current_state == "sleeping":
+        if self._current_state == "sleeping" and key != "dangle":
             return False
         if self._mode == "reaction" and self._reaction_key == key and hold:
             self._reaction_hold = True
@@ -521,15 +521,18 @@ class SpriteEngine:
                 self._mode = "loop"
             else:
                 self._reaction_clock += dt
-                # While user actively drags Gemi, gently loop the mid-air dangle segment
+                # While user actively drags Gemi, loop the full seamless scruff-dangle clip.
                 if self._reaction_hold:
-                    loop_start = rdur * 0.22
-                    loop_end = rdur * 0.72
-                    if self._reaction_clock >= loop_end and loop_end > loop_start:
-                        span = loop_end - loop_start
-                        self._reaction_clock = loop_start + ((self._reaction_clock - loop_start) % span)
-                elif self._reaction_clock >= rdur:
-                    # Clip ended cleanly on neutral idle.jpg -> resume target state seamlessly!
+                    if self._reaction_key == "dangle":
+                        self._reaction_clock = self._reaction_clock % rdur
+                    else:
+                        loop_start = rdur * 0.22
+                        loop_end = rdur * 0.72
+                        if self._reaction_clock >= loop_end and loop_end > loop_start:
+                            span = loop_end - loop_start
+                            self._reaction_clock = loop_start + ((self._reaction_clock - loop_start) % span)
+                elif (self._reaction_release_pending and self._reaction_key == "dangle") or self._reaction_clock >= rdur:
+                    # Clip ended (or drag released from full-loop dangle) -> resume target state cleanly!
                     self._reaction_key = ""
                     self._reaction_clock = 0.0
                     self._reaction_release_pending = False
